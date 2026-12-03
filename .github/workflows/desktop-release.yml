@@ -772,3 +772,5 @@ jobs:
             if [[ "$RELEASE_PRERELEASE" == true ]]; then args+=(--prerelease); fi
             gh "${args[@]}" "${assets[@]}"
           fi
+
+# fork note: registered for snm1080 fork builds (no behavior change).

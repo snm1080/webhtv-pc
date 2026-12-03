@@ -514,6 +514,152 @@ void main() {
     });
   });
 
+  group('本站包服务器同源（ExternalPlayers.isSiteServerTarget）', () {
+    test('dou 网盘代理地址与本站 api 同源：命中', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'http://127.0.0.1:2333/proxy/quark/abc123',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isTrue,
+      );
+    });
+
+    test('api 的路径与尾斜杠不影响 origin 比较', () {
+      for (final api in [
+        'http://127.0.0.1:2333',
+        'http://127.0.0.1:2333/',
+        'http://127.0.0.1:2333/spider/quark/3',
+      ]) {
+        expect(
+          ExternalPlayers.isSiteServerTarget(
+            'http://127.0.0.1:2333/proxy/uc/xyz',
+            api,
+          ),
+          isTrue,
+          reason: api,
+        );
+      }
+    });
+
+    test('同为回环但端口不同：不命中（钥匙是本站 api 的 origin，不是回环）', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'http://127.0.0.1:2334/proxy/quark/abc',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isFalse,
+      );
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'http://127.0.0.1:9988/proxy/quark/abc',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isFalse,
+      );
+    });
+
+    test('host 字面不同不做别名归一：localhost 与 127.0.0.1 互不命中', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'http://localhost:2333/proxy/quark/abc',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isFalse,
+      );
+    });
+
+    test('带 Header 的公网直链与本站 api 不同源：不命中', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'https://cdn.example.com/media/a.m3u8',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isFalse,
+      );
+    });
+
+    test('公网同源同样命中：规则是 origin 相等，不是回环特判', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'https://api.example.com:8443/proxy/play/1',
+          'https://api.example.com:8443/spider/x/3',
+        ),
+        isTrue,
+      );
+    });
+
+    test('默认端口归一：显式 :80/:443 与省略视为同源', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'http://example.com:80/proxy/1',
+          'http://example.com/spider/x/3',
+        ),
+        isTrue,
+      );
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'https://example.com/proxy/1',
+          'https://example.com:443/spider/x/3',
+        ),
+        isTrue,
+      );
+    });
+
+    test('scheme 不同不命中', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'https://127.0.0.1:2333/proxy/quark/abc',
+          'http://127.0.0.1:2333/spider/dou/3',
+        ),
+        isFalse,
+      );
+    });
+
+    test('大小写差异由 Uri 规范化吸收', () {
+      expect(
+        ExternalPlayers.isSiteServerTarget(
+          'HTTP://EXAMPLE.COM/proxy/1',
+          'http://example.com/Spider/x/3',
+        ),
+        isTrue,
+      );
+    });
+
+    test('api 不是 http(s) 或缺失：不命中', () {
+      for (final api in [
+        null,
+        '',
+        '   ',
+        'csp_DouDou',
+        r'D:\spiders\dou.js',
+        'file:///opt/spiders/dou.js',
+      ]) {
+        expect(
+          ExternalPlayers.isSiteServerTarget(
+            'http://127.0.0.1:2333/proxy/quark/abc',
+            api,
+          ),
+          isFalse,
+          reason: '$api',
+        );
+      }
+    });
+
+    test('待播地址不是 http(s)：不命中', () {
+      for (final url in ['', r'D:\media\a.mkv', 'ftp://127.0.0.1:2333/a']) {
+        expect(
+          ExternalPlayers.isSiteServerTarget(
+            url,
+            'http://127.0.0.1:2333/spider/dou/3',
+          ),
+          isFalse,
+          reason: url,
+        );
+      }
+    });
+  });
+
   group('本地文件（ExternalPlayers.launch）', () {
     test('Windows 路径给裸路径，不套 potplayer:// 协议', () async {
       List<String>? usedArgs;

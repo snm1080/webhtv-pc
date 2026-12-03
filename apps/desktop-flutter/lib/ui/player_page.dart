@@ -8183,7 +8183,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
             TextButton(
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: playUrl));
-                if (!mounted) return;
+                if (!context.mounted) return;
                 Navigator.of(context).pop();
                 showToast('已复制链接', kind: ToastKind.success);
               },

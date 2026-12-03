@@ -427,9 +427,12 @@ class CatNodeRuntime {
 
   /// 启动宿主 `/msg` 占位服务，返回其端口。
   ///
-  /// 这是一个最小 HTTP 服务：读弃请求体，回 `200 {"success":true}`。
+  /// 这是一个最小 HTTP 服务：读弃请求体，回 `200 {}`。
   /// 不解析 bundle 的消息语义（那是 bundle 自己的 profile 机制），但**不能掐断连接**
   /// ——掐断会让 bundle 端抛 `read ECONNRESET`（见 [_writeBoot] 注释）。
+  /// 应答体必须是空对象：bundle 启动时用 `queryProfile` 的回包整表替换
+  /// 本地 db 并落盘，回非空对象（如 `{"success":true}`）会把它的
+  /// `default.db.json` 覆写成回包本身，设置与登录态每次重启全灭。
   Future<int> _startBacking() async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final port = server.port;
@@ -454,7 +457,7 @@ class CatNodeRuntime {
           const Duration(seconds: 5),
           onTimeout: () {},
         );
-        const body = '{"success":true}';
+        const body = '{}';
         socket.write(
           'HTTP/1.1 200 OK\r\n'
           'Content-Type: application/json; charset=utf-8\r\n'

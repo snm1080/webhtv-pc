@@ -9027,6 +9027,10 @@ class AppState extends ChangeNotifier
     // 缺失时回退按片名。由播放器从 PlaybackRequest.tmdb 透传。
     int tmdbId = 0,
     String mediaType = '',
+    // 显式完成标记：缺省 null = 由存储层按 position/duration 推导。
+    // 只有「确知播完、但拿不到总时长」的调用方才传 true（如外挂播放
+    // 靠 MPC-BE 播完自关判完），不要拿它伪造进度数值。
+    bool? completed,
   }) {
     final database = _database;
     final effectiveSiteKey = siteKey ?? _selectedSite?.key ?? 'cli';
@@ -9072,6 +9076,7 @@ class AppState extends ChangeNotifier
         episodeId: episodeId,
         positionMs: position.inMilliseconds,
         durationMs: duration.inMilliseconds,
+        completed: completed,
         // 写入永远带**具体源**：全局历史只是读视图，不能把新进度写成
         // "无源"的老记录（否则切回按源隔离时就看不见了）。
         // 用原来源配置播放时以调用方给的 sourceKey 为准（见参数注释）。

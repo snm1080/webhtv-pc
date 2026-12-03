@@ -1717,6 +1717,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       );
       return;
     }
+    _dispatchAdvanceAfterCompletion();
+  }
+
+  /// 连播裁决与执行：定时关闭 → 队列 → [decidePlaybackAdvance] → 取下一集。
+  ///
+  /// 内置播完（[_advanceAfterCompletion] 过闸门后）与自动外挂播完
+  /// （[_advanceAfterExternalCompletion]）共用这一段，保证两条路径的
+  /// 口径（自动连播开关、循环模式、季度边界、末集停止）永远一致；
+  /// 两边的入口守卫不同（内置看 `completed` 真伪与 [_progressReady]，
+  /// 外挂看进程退出与片尾判定），所以守卫留在各自入口、不进这里。
+  void _dispatchAdvanceAfterCompletion() {
     if (_sleepTimer.shouldStopOnEpisodeEnd()) {
       _sleepStoppedAtCompletion = true;
       _stopBySleepTimer();
@@ -2268,7 +2279,15 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _skipPlanDurationMs = -1;
     setState(() => _loadError = null);
     // 自动外挂分流：命中时本次播放交给外部播放器，不再走内置打开。
-    if (await _routeToExternalPlayer(intent, generation, sessionRevision)) {
+    // 预载交接带来的时长/起点一并透传：外挂连播的「播到片尾」判定要用
+    // （见 [_armExternalWatch]），除此之外本页没有这集的时长来源。
+    if (await _routeToExternalPlayer(
+      intent,
+      generation,
+      sessionRevision,
+      preloadedStart: preloadedStart,
+      preloadedDurationMs: preloadedDurationMs,
+    )) {
       return;
     }
     final controller = _controller;
@@ -4142,6 +4161,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _clearEpisodeSwitchFrame();
     _resetEpisodePreloads();
     widget.state.cancelSkipPrefetch();
+    _invalidateExternalWatch();
     _releaseProxySession?.call();
     _releaseProxySession = null;
     windowManager.removeListener(this);
@@ -4693,9 +4713,34 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   /// 当前外调中的播放器；`null` 表示没有外调播放。
   ///
-  /// 只在 UI 层记事：外部进程什么时候退出我们不知道，也不去轮询。它只用来
-  /// 回答一个问题——换集前要不要提醒用户「外部播放会断」。
+  /// 它回答的问题是「换集前要不要提醒用户外部播放会断」。手动外调不监视
+  /// 进程退出（detached 拉起，本来也拿不到）；**自动外挂**则会监视退出
+  /// 以便播完接下一集，监视状态记在下面几个字段里，与这里分开。
   String? _externalPlayerRunning;
+
+  /// 自动外挂的退出监视代次：每次装上新监视、每次作废都 +1。
+  ///
+  /// 进程退出是异步回调，而用户随时可能换集/重播/离开页面——旧进程的
+  /// 退出晚一步到达时绝不能再触发跳集。回调先核对代次（再核对媒体
+  /// generation），对不上就丢弃。作废点：[_openTarget]（一切显式换集）、
+  /// [dispose]、装上新监视时覆盖。
+  int _externalWatchSerial = 0;
+
+  /// 本次自动外挂的拉起时刻（墙钟）：退出时用「现在 − 拉起 + 起播定位」
+  /// 估算播到的位置。墙钟含缓冲与用户在外部播放器里的暂停，是估算
+  /// 而非精确进度——它只服务于「接近片尾才连播」这道防误跳闸门。
+  DateTime? _externalLaunchAt;
+
+  /// 本次外挂的起播定位（续播点；从头播为零）。
+  Duration _externalStartAt = Duration.zero;
+
+  /// 本集总时长（毫秒）；只有预载交接带下来时才有，其余时候为 null。
+  int? _externalDurationMs;
+
+  /// 本次拉起的是不是 MPC-BE 的 `/close` 路径（播完自关）。时长不可得
+  /// 时，只有这条路径的退出能当作「播完」；其他播放器的退出无法区分
+  /// 播完与手动关窗，不接下一集。
+  bool _externalCloseWhenFinished = false;
 
   /// 自动外挂分流：「自动用外部播放器打开」开启时，在 [_load] 的内置打开
   /// 之前判断本次结果能否交给已配置的外部播放器。返回 true = 本次播放已被
@@ -4724,8 +4769,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   Future<bool> _routeToExternalPlayer(
     PlaybackRequest intent,
     int generation,
-    int sessionRevision,
-  ) async {
+    int sessionRevision, {
+    Duration? preloadedStart,
+    int? preloadedDurationMs,
+  }) async {
     final state = widget.state;
     if (!state.autoExternalPlayer) return false;
     final executable = state.externalPlayerPath;
@@ -4739,10 +4786,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 交给外部播放器的会话。
     final release = _releaseProxySession;
     _releaseProxySession = null;
+    // 自动分流的拉起与手动外调有两点不同（手动一律保持原样）：
+    // - 请求「播完自关」（仅 MPC-BE 生效，见 [ExternalPlayers.launch]）；
+    // - 把进程要回来等它退出——播完连播只能靠这个信号，内置的
+    //   `completed` 在外挂路径下永远不会来。
+    Process? launchedProcess;
     final result = await ExternalPlayers.launch(
       executable: executable,
       url: url,
       starter: widget.externalPlayerStarter,
+      closeWhenFinished: true,
+      onStarted: (process) => launchedProcess = process,
     );
     // 启动期间用户可能已换集/离开：本次加载已被新一代取代时什么都不做，
     // 由新一代自己的 _load 决定播法（它若也命中会再 launch 一次）。
@@ -4762,7 +4816,139 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 直播会话与内置打开成功时同一记账：标记本目标已在播（只是播在外部）。
     widget.liveSession?.confirmPlayback(sessionRevision);
     state.log.info('自动外挂：已用外部播放器打开', scope: 'player');
+    _armExternalWatch(
+      process: launchedProcess,
+      generation: generation,
+      closeWhenFinished: ExternalPlayers.isMpcBe(executable),
+      startPosition: intent.startPosition ?? preloadedStart ?? Duration.zero,
+      durationMs: preloadedDurationMs,
+    );
     return true;
+  }
+
+  /// 给本次自动外挂装上退出监视：进程退出且代次/generation 都还是
+  /// 当前的，才进 [_onExternalPlayerExited] 裁决要不要接下一集。
+  void _armExternalWatch({
+    required Process? process,
+    required int generation,
+    required bool closeWhenFinished,
+    required Duration startPosition,
+    required int? durationMs,
+  }) {
+    final serial = ++_externalWatchSerial;
+    _externalLaunchAt = _recoveryNow;
+    _externalStartAt = startPosition;
+    _externalDurationMs = durationMs != null && durationMs > 0
+        ? durationMs
+        : null;
+    _externalCloseWhenFinished = closeWhenFinished;
+    if (process == null) return;
+    final Future<int> exitCode;
+    try {
+      exitCode = process.exitCode;
+    } catch (_) {
+      // 拿不到退出未来（替身进程/异常宿主）：只保留在播记事，不连播。
+      widget.state.log.debug(
+        '自动外挂：无法监视外部进程退出，本集不连播',
+        scope: 'player',
+      );
+      return;
+    }
+    unawaited(
+      exitCode.then(
+        (_) {
+          if (!mounted) return;
+          if (serial != _externalWatchSerial) return;
+          if (generation != _mediaGeneration) return;
+          _onExternalPlayerExited();
+        },
+        onError: (_) {
+          // 监视本身失败：宁可停住，也不凭一个坏信号跳集。
+        },
+      ),
+    );
+  }
+
+  /// 作废当前的外挂退出监视（见 [_externalWatchSerial] 的作废点清单）。
+  void _invalidateExternalWatch() {
+    _externalWatchSerial++;
+    _externalLaunchAt = null;
+    _externalStartAt = Duration.zero;
+    _externalDurationMs = null;
+    _externalCloseWhenFinished = false;
+  }
+
+  /// 自动外挂的进程退出了：先清监视与在播标记，再裁决「是不是播完」。
+  ///
+  /// 播完的判据（防误跳优先）：
+  /// - 已知总时长：估算位置（起播定位 + 墙钟时长）达到总时长的 85%
+  ///   才算播完——用户中途关窗时估算位置停在中途，不会误跳；
+  /// - 不知总时长：只有 MPC-BE 的 `/close` 路径（播完才自关）把退出
+  ///   当播完；其他播放器的退出无法区分播完与手动关窗，不接。
+  void _onExternalPlayerExited() {
+    final launchAt = _externalLaunchAt;
+    final durationMs = _externalDurationMs;
+    final closeWhenFinished = _externalCloseWhenFinished;
+    final startAt = _externalStartAt;
+    _invalidateExternalWatch();
+    if (_externalPlayerRunning != null) {
+      setState(() => _externalPlayerRunning = null);
+    }
+    if (_isLive || _isCatchup) return;
+    if (durationMs != null && launchAt != null) {
+      final positionMs =
+          startAt.inMilliseconds +
+          _recoveryNow.difference(launchAt).inMilliseconds;
+      if (positionMs * 100 < durationMs * 85) {
+        widget.state.log.info(
+          '自动外挂：外部播放器在片尾前退出（估算 $positionMs/${durationMs}ms），不连播',
+          scope: 'player',
+        );
+        return;
+      }
+    } else if (!closeWhenFinished) {
+      widget.state.log.info(
+        '自动外挂：总时长未知且非播完自关路径，外部播放器退出不连播',
+        scope: 'player',
+      );
+      return;
+    }
+    widget.state.log.info('自动外挂：判定播完，接下一集', scope: 'player');
+    _advanceAfterExternalCompletion();
+  }
+
+  /// 外挂播完的接集入口：裁决与取集复用内置连播的
+  /// [_dispatchAdvanceAfterCompletion]，不另写一套口径。
+  ///
+  /// 入口守卫与内置侧不同：[_progressReady] 在外挂路径下恒为 false
+  /// （[_load] 提前返回，进度就绪那步没机会跑），不能照搬；防重入与
+  /// 直播/回看排除与内置一致。
+  ///
+  /// 单集循环单独处理：内置侧是 seek 回开头重播，外挂没有可 seek 的
+  /// 内置媒体，改为把当前集重新走一遍 [_openTarget]（重新解析 + 重新
+  /// 分流）。聚合分集（TMDB 分组）下下标口径不同，不在此处理，落回
+  /// 共享裁决（其 replay 在外挂下无实际动作，与内置未接管时一致）。
+  void _advanceAfterExternalCompletion() {
+    if (_advanceInFlight || _isLive || _isCatchup) return;
+    if (!_hasQueue && _repeat == PlaybackRepeat.one) {
+      final episodes = _episodesCache.isNotEmpty ? _episodesCache : _episodes;
+      if (_aggregatedEpisodeGroups(episodes) == null) {
+        final index = _request.episodeIndex;
+        if (index >= 0 && index < episodes.length) {
+          _advanceInFlight = true;
+          unawaited(
+            _openTarget(
+              episodes[index],
+              flag: _request.flag,
+              episodeIndex: index,
+              startPosition: Duration.zero,
+            ).whenComplete(() => _advanceInFlight = false),
+          );
+          return;
+        }
+      }
+    }
+    _dispatchAdvanceAfterCompletion();
   }
 
   /// 用外部本地播放器打开当前这一集。
@@ -4871,6 +5057,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     double? rate,
     bool allowEpisodePreload = true,
   }) async {
+    // 任何一次显式换集都先作废外挂退出监视：旧进程稍后退出时，
+    // 不得把「用户刚换走」误判成「上一集播完」再跳一集。
+    _invalidateExternalWatch();
     final state = widget.state;
     // 外调播放依赖当前代理会话：换集会重建会话并撤掉 token，外部播放器随即
     // 断流。撤之前先把话说清楚，别让用户以为播放器自己崩了。

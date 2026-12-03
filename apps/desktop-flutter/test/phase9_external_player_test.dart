@@ -391,6 +391,129 @@ void main() {
     });
   });
 
+  group('播完自关与进程回交（ExternalPlayers.launch）', () {
+    test('MPC-BE 播完自关：开关在目标之前，/play /close 齐全', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, [
+        '/play',
+        '/close',
+        'http://127.0.0.1:51234/p/token/YWJj',
+      ]);
+    });
+
+    test('32 位 mpc-be.exe 同样吃播完自关参数', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\MPC-BE\mpc-be.exe',
+        url: 'https://cdn.example.com/a.m3u8',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['/play', '/close', 'https://cdn.example.com/a.m3u8']);
+    });
+
+    test('MPC-BE 未要求播完自关时 argv 与原来逐字一致', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['http://127.0.0.1:51234/p/token/YWJj']);
+    });
+
+    test('其他播放器不吃播完自关：mpv argv 不变', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\mpv\mpv.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['http://127.0.0.1:51234/p/token/YWJj']);
+    });
+
+    test('其他播放器不吃播完自关：PotPlayer 仍只有协议参数', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\PotPlayer\PotPlayerMini64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['potplayer://http://127.0.0.1:51234/p/token/YWJj']);
+    });
+
+    test('onStarted 把拉起的进程原样交回', () async {
+      final fake = _FakeProcess();
+      Process? handed;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\mpv\mpv.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        starter: (_, _) async => fake,
+        onStarted: (process) => handed = process,
+      );
+      expect(result.ok, isTrue);
+      expect(identical(handed, fake), isTrue);
+    });
+
+    test(
+      '缺省普通模式拉起的进程可以等到退出（detached 等不到）',
+      () async {
+        Process? handed;
+        final result = await ExternalPlayers.launch(
+          executable: '/bin/true',
+          url: 'http://127.0.0.1:9/a.m3u8',
+          onStarted: (process) => handed = process,
+        );
+        expect(result.ok, isTrue);
+        expect(handed, isNotNull);
+        expect(await handed!.exitCode, 0);
+      },
+      skip: Platform.isWindows ? '需要 POSIX 的 /bin/true' : false,
+    );
+
+    test('isMpcBe 只认文件名，不认显示名与目录名', () {
+      expect(ExternalPlayers.isMpcBe(r'C:\MPC-BE x64\mpc-be64.exe'), isTrue);
+      expect(ExternalPlayers.isMpcBe(r'D:\players\MPC-BE.EXE'), isTrue);
+      expect(ExternalPlayers.isMpcBe(r'D:\mpc-be\vlc.exe'), isFalse);
+      expect(ExternalPlayers.isMpcBe(r'D:\players\mpc-be64.exe.bak'), isFalse);
+      expect(ExternalPlayers.isMpcBe(''), isFalse);
+    });
+  });
+
   group('本地文件（ExternalPlayers.launch）', () {
     test('Windows 路径给裸路径，不套 potplayer:// 协议', () async {
       List<String>? usedArgs;

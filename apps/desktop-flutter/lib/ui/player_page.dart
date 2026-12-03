@@ -7889,7 +7889,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final params = _controller.videoParams;
     final audioParams = _controller.audioParams;
     final diagnostics = _diagnostics;
+    // 播放链接取 `_request.url` 本人：它就是经 `proxyDecision` 归一化后
+    // 交给引擎/外部播放器的最终地址（内置 `openWithRetry` 与外挂
+    // `ExternalPlayers.launch` 读的是同一个字段），不是 episodeTarget
+    // 那种入口形态。从 `_request` 读而不是从引擎读，外挂态下同样成立——
+    // 外挂时引擎根本没打开过这条地址。空串时整行与复制动作一起缺席。
+    final playUrl = _request.url.trim();
     final rows = <(String, String)>[
+      if (playUrl.isNotEmpty) ('播放链接', playUrl),
       ('分辨率', _mediaResolution()),
       (
         '显示比例',
@@ -7945,6 +7952,16 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
           ),
         ),
         actions: [
+          if (playUrl.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: playUrl));
+                if (!mounted) return;
+                Navigator.of(context).pop();
+                showToast('已复制链接', kind: ToastKind.success);
+              },
+              child: const Text('复制链接'),
+            ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('关闭'),

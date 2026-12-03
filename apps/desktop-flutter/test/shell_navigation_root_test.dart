@@ -232,6 +232,8 @@ void main() {
     'detail exit resets pending search and preserves settings reentry policy',
     (tester) async {
       await _mount(tester);
+      // 新启动契约落点播区：先切回首页，本条测的仍是首页发起的搜索。
+      await _select(tester, 0);
       tester
           .widget<HomePage>(find.byType(HomePage))
           .onSearch('fixture keyword');

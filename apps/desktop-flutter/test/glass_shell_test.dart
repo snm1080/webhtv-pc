@@ -679,6 +679,9 @@ void main() {
       ),
     );
     await settle(tester);
+    // 新启动契约落点播区：先切回首页，再拍「无配置空态」这张。
+    tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+    await settle(tester);
     final light = await _shoot(tester, boundary);
     await _save(
       tester,
@@ -788,6 +791,10 @@ void main() {
       );
       await settle(tester);
       expect(tester.takeException(), isNull);
+      // 新启动契约落点播区：每次挂载后先切回首页，本条的边界断言与
+      // 截图都以首页为起点（后面的八页巡检自己逐页点过去，不受影响）。
+      tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+      await settle(tester);
     }
 
     final (:flat, :stripes, :heroPath) = (await tester.runAsync(() async {

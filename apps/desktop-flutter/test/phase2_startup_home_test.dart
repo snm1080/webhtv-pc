@@ -1,7 +1,9 @@
-/// 启动首页与站点请求解耦，站点内容只在用户进入点播或选择站点后加载。
+/// 启动契约（2026-12-03 起）：`bootstrap` 只恢复选择、不拉首页；壳层在启动
+/// 收尾自动拉取恢复站点的首页，冷启动落点播区。
 ///
-/// 使用真实 `AppShell`、`AppState` 与捕获客户端验证冷启动不加载站点，同时保留
-/// 用户明确进入点播后的首页请求，以及已有结果的幂等行为。
+/// 使用真实 `AppShell`、`AppState` 与捕获客户端验证：状态层本身不发请求、
+/// 壳层挂载后恰好加载一次、进入点播不重复加载（幂等）、同 key 站点更新后
+/// 启动加载使用最新地址。
 
 /// 装配注意（踩过三次，务必保留）：
 /// - **一切真实 I/O（`createTemp`、`bootstrap`、`importConfig`）都放在 `setUp` 里**。
@@ -159,7 +161,8 @@ void main() {
     } catch (_) {}
   });
 
-  testWidgets('冷启动：恢复上次站点，但进入 Home 时不请求站点首页', (tester) async {
+  testWidgets('冷启动：恢复上次站点，启动即自动加载其首页', (tester) async {
+    // bootstrap 本身仍只恢复选择：拉取由壳层在启动收尾触发，不在状态层。
     expect(coldState.selectedSite?.key, 'startup_site');
     expect(coldState.homeResult, isNull);
     expect(coldClient.requests, isEmpty);
@@ -167,12 +170,13 @@ void main() {
     await _mountShell(tester, coldState);
 
     expect(coldState.selectedSite?.key, 'startup_site');
-    expect(coldState.homeResult, isNull);
     expect(
-      coldClient.requests,
-      isEmpty,
-      reason: '启动进入 Home 不得自动请求最后使用站点的首页或分类',
+      coldState.homeResult?.list.single.vodName,
+      '冷启动影片',
+      reason: '启动收尾应自动请求恢复站点的首页，不再需要用户手动点站点',
     );
+    expect(coldClient.requests, hasLength(1));
+    expect(coldClient.requests.single.path, '/vod/api');
   });
 
   testWidgets('详情覆盖期间 Shell 状态通知不会重建后台 Home', (tester) async {
@@ -204,6 +208,9 @@ void main() {
 
   testWidgets('详情覆盖期间 Hero 状态通知不会重建 Home 页面', (tester) async {
     await _mountShell(tester, coldState);
+    // 冷启动落点播区：先切回首页区，本条测的仍是 Home 页面的重建行为。
+    tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+    await settle(tester);
     final home = tester.element(find.byType(HomePage)) as StatefulElement;
     final navigator = tester.state<NavigatorState>(
       find.byType(Navigator).first,
@@ -229,20 +236,26 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('用户进入点播时才加载恢复的站点', (tester) async {
+  testWidgets('启动即加载恢复的站点，进入点播不重复加载', (tester) async {
     await _mountShell(tester, coldState);
-    expect(coldClient.requests, isEmpty);
+    expect(coldClient.requests, hasLength(1), reason: '启动收尾已自动加载恢复站点');
+    expect(coldState.homeResult?.list.single.vodName, '冷启动影片');
 
     tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(1);
     await settle(tester);
 
-    expect(coldClient.requests, hasLength(1));
+    expect(
+      coldClient.requests,
+      hasLength(1),
+      reason: '已有首页结果时进入点播不得重复请求（幂等守卫）',
+    );
     expect(coldState.homeResult?.list.single.vodName, '冷启动影片');
   });
 
-  testWidgets('进入点播前同key站点更新时使用最新地址加载', (tester) async {
-    await _mountShell(tester, coldState);
-    tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(1);
+  testWidgets('同key站点更新后启动加载使用最新地址', (tester) async {
+    // 更新必须赶在启动加载之前落下：加载在触发瞬间读当前站点对象，
+    // 用的是更新后的地址，而不是恢复时的旧地址（防 stale 口径不变，
+    // 只是触发点从「进入点播」提前到了「启动收尾」）。
     final updated = await tester.runAsync(
       () => coldState.addInjectedSites(
         jsonEncode([
@@ -259,7 +272,7 @@ void main() {
     expect(updated, 1);
     expect(coldState.selectedSite?.name, '刷新后的站点');
 
-    await settle(tester);
+    await _mountShell(tester, coldState);
 
     expect(coldClient.requests, hasLength(1));
     expect(coldClient.requests.single.port, 19979);

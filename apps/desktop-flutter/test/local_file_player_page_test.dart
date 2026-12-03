@@ -164,6 +164,7 @@ class _RecordingState extends AppState {
     String? sourceKey,
     int tmdbId = 0,
     String mediaType = '',
+    bool? completed,
   }) {
     progressWrites.add((
       vodId: vod.vodId,

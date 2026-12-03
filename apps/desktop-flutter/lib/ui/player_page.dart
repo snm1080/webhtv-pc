@@ -5045,6 +5045,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 直播会话与内置打开成功时同一记账：标记本目标已在播（只是播在外部）。
     widget.liveSession?.confirmPlayback(sessionRevision);
     state.log.info('自动外挂：已用外部播放器打开', scope: 'player');
+    // 历史补写（起播记录）：外挂路径没有引擎进度可写，只能在这里按
+    // 起播意图先落一条——position 是本次起播定位，duration 只有预载
+    // 交接带下来时才有、否则记 0（未知）。同一集在本页只写一次
+    // （防回退去重，见 [_externalStartRecordKeys]）。
+    if (_externalStartRecordKeys.add(_externalStartRecordKey(intent))) {
+      _recordExternalProgress(
+        intent,
+        intent.startPosition ?? preloadedStart ?? Duration.zero,
+        Duration(milliseconds: preloadedDurationMs ?? 0),
+      );
+    }
     _armExternalWatch(
       process: launchedProcess,
       generation: generation,
@@ -5069,6 +5080,86 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         state.siteInActiveSource(intent.siteKey) ??
         state.siteByKey(intent.siteKey);
     return site?.api;
+  }
+
+  /// 已写过「起播记录」的集（防回退去重，键见 [_externalStartRecordKey]）。
+  ///
+  /// 换画质/重试都会重走 [_load] 并再次分流成功，若每次都按起播定位
+  /// 写一遍，就会把用户在外部播放器里已经看过的进度覆盖回起点。同一
+  /// 页面会话内同一集只写一次；判定播完时把键摘掉，本页内重播这一集
+  /// 时起播记录可以再写。
+  final Set<String> _externalStartRecordKeys = <String>{};
+
+  String _externalStartRecordKey(PlaybackRequest request) => [
+    request.sourceKey,
+    request.siteKey,
+    request.vodId,
+    request.playbackFlag,
+    request.episodeTarget,
+  ].join('\u0000');
+
+  /// 外挂路径的历史补写。
+  ///
+  /// 内置的 [_persistProgress] 靠引擎位置/时长驱动，而外挂路径下
+  /// [_progressReady] 恒为 false、引擎从未打开过媒体，那条路全程空转，
+  /// 历史完全不更新。外挂只能在两个确定性时点显式补写：分流成功（起播
+  /// 记录）与判定播完（完成标记，见 [_onExternalPlayerExited]）。
+  ///
+  /// 字段口径与 [_persistProgress] 逐项一致：vod/flag/siteKey/sourceKey
+  /// 同源透传，episodeId 存**站点入口目标**（[PlaybackRequest.episodeTarget]，
+  /// 不是解析后的播放地址），带 TMDB 身份时同补季度进度。底层只走
+  /// [AppState.recordProgress]——隐身闸门、追番回写、revision 通知都在
+  /// 那一层，直接写库会全部绕过。
+  ///
+  /// 与 [_persistProgress] 的差别只在守卫与数值来源：那边防的是引擎伪
+  /// 位置，这边没有引擎，position/duration 由调用方按起播意图与预载
+  /// 时长显式给；duration 为 0（未知）也照写起播记录，不套用那边
+  /// 「时长为 0 不写」的引擎口径。
+  void _recordExternalProgress(
+    PlaybackRequest request,
+    Duration position,
+    Duration duration, {
+    bool? completed,
+  }) {
+    // 直播/回看没有点播时间轴，写进去只会污染点播历史（与
+    // [_persistProgress] 及直播历史防污染口径一致）；本地文件的站标识
+    // 是合成的、集 id 是磁盘路径，同理不写。
+    if (request.isLive || request.isLocal || _isLive || _isCatchup) return;
+    widget.state.recordProgress(
+      vod: Vod(
+        vodId: request.vodId,
+        vodName: request.vodName,
+        vodPic: request.vodPic,
+      ),
+      flag: request.playbackFlag,
+      episodeName: request.episodeName,
+      // 存**站点入口目标**而不是解析后的播放地址（同 [_persistProgress]）。
+      episodeId: request.episodeTarget,
+      position: position,
+      duration: duration,
+      siteKey: request.siteKey,
+      sourceKey: request.sourceKey,
+      tmdbId: request.tmdb?.tmdbId ?? 0,
+      mediaType: request.tmdb?.mediaType.name ?? '',
+      completed: completed,
+    );
+    // 季度进度：与 [_persistProgress] 同条件、同口径。
+    final identity = request.tmdb;
+    if (identity != null && identity.hasIdentity) {
+      widget.state.recordSeasonProgress(
+        identity: identity,
+        scope: identity.hasSeason
+            ? KnownSeason(identity.seasonNumber)
+            : const UnknownSeason(),
+        siteKey: request.siteKey,
+        vodId: request.vodId,
+        sourceFlag: request.playbackFlag,
+        sourceEpisodeName: request.episodeName,
+        sourceEpisodeUrl: request.episodeTarget,
+        positionMs: position.inMilliseconds,
+        durationMs: duration.inMilliseconds,
+      );
+    }
   }
 
   /// 给本次自动外挂装上退出监视：进程退出且代次/generation 都还是
@@ -5159,6 +5250,24 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       return;
     }
     widget.state.log.info('自动外挂：判定播完，接下一集', scope: 'player');
+    // 历史补写（完成标记）：赶在接集改写 [_request] 之前，把刚播完的
+    // 这一集标记完成。摘掉起播去重键：本页内重播这一集时可以再写起播。
+    if (durationMs != null) {
+      // 已知总时长：position 与 duration 写成恰好相等，存储层据此
+      // 推导 completed；不写墙钟估算位置——那只是连播判据，不是进度。
+      final full = Duration(milliseconds: durationMs);
+      _recordExternalProgress(_request, full, full);
+    } else {
+      // MPC-BE 播完自关判完：总时长未知，不伪造数值——显式传
+      // completed，position/duration 沿起播记录口径。
+      _recordExternalProgress(
+        _request,
+        startAt,
+        Duration.zero,
+        completed: true,
+      );
+    }
+    _externalStartRecordKeys.remove(_externalStartRecordKey(_request));
     _advanceAfterExternalCompletion();
   }
 

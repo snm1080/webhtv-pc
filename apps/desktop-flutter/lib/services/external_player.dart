@@ -263,6 +263,19 @@ ConvertTo-Json -InputObject \$result -Compress
         lower.startsWith('file://');
   }
 
+  /// 是不是 MPC-BE（按可执行文件名判断，与探测表的登记一致）。
+  ///
+  /// 显示名是用户可改的（选择框允许改名），只有文件名可靠——改名成
+  /// 「VLC」的 PotPlayer 仍按文件名走 PotPlayer 协议，同理这里认文件名。
+  static bool isMpcBe(String executable) {
+    final fileName = executable
+        .trim()
+        .split(RegExp(r'[/\\]'))
+        .last
+        .toLowerCase();
+    return fileName == 'mpc-be.exe' || fileName == 'mpc-be64.exe';
+  }
+
   /// 启动播放器打开 [url]。
   ///
   /// 输入接受 http(s) 媒体地址、`file://` URI 与本地文件绝对路径
@@ -270,12 +283,23 @@ ConvertTo-Json -InputObject \$result -Compress
   ///
   /// PotPlayer 的 `potplayer://` 只是**远程地址**的原生协议包装：本地路径必须
   /// 给裸路径，`potplayer://D:\a.mkv` 会被当成 URL 的 host，路径直接丢。
+  ///
+  /// [closeWhenFinished] 请求「播完自关」：目前只有 MPC-BE 有对应的命令行
+  /// 契约（`/play /close`，见实现处注释），其他播放器传了也只当没传，
+  /// argv 与未开启时逐字一致。
+  ///
+  /// [onStarted] 把拉起的进程交回给调用方（用来等它退出）。缺省的启动
+  /// 方式随之分岔：没人等退出时仍用 detached（进程与应用脱钩）；有人等
+  /// 时改用普通模式——detached 进程的 `exitCode` 永远不会完成。注入了
+  /// [starter] 时一律用注入的，进程原样转交 [onStarted]。
   static Future<ExternalPlayerLaunchResult> launch({
     required String executable,
     required String url,
     bool Function(String path)? exists,
     Future<Process> Function(String executable, List<String> arguments)?
     starter,
+    bool closeWhenFinished = false,
+    void Function(Process process)? onStarted,
   }) async {
     final target = url.trim();
     final exe = executable.trim();
@@ -306,8 +330,21 @@ ConvertTo-Json -InputObject \$result -Compress
                 fileName == 'potplayermini.exe')
         ? 'potplayer://$target'
         : target;
+    // 「播完自关」只有 MPC-BE 有命令行契约：`/play` 保证加载后立即播放
+    // （否则它可能只把地址挂上不播），`/close` 让它在播完后自己退出——
+    // 调用方正是靠这个退出推断「这一集播完了」。开关写在目标之前，
+    // 与 MPC-BE 文档的 `mpc-be.exe [开关] [文件]` 顺序一致；其他播放器
+    // 没有等价开关，argv 保持原样。
+    final arguments = closeWhenFinished && isMpcBe(exe)
+        ? <String>['/play', '/close', argument]
+        : <String>[argument];
     try {
-      await (starter ?? _startDetached)(exe, [argument]);
+      final process = await (starter ??
+          (onStarted == null ? _startDetached : _startWatched))(
+        exe,
+        arguments,
+      );
+      onStarted?.call(process);
       return const ExternalPlayerLaunchResult.success();
     } catch (error) {
       return ExternalPlayerLaunchResult.failure('启动播放器失败：$error');
@@ -318,6 +355,19 @@ ConvertTo-Json -InputObject \$result -Compress
     String executable,
     List<String> arguments,
   ) => Process.start(executable, arguments, mode: ProcessStartMode.detached);
+
+  /// 普通模式拉起：进程与应用保持父子关系，`exitCode` 会在退出时完成。
+  static Future<Process> _startWatched(
+    String executable,
+    List<String> arguments,
+  ) async {
+    final process = await Process.start(executable, arguments);
+    // 普通模式下子进程的输出是管道：没人读，写满就会把子进程卡住。
+    // GUI 播放器基本不输出，但排空兜底——监视退出不该反过来影响播放。
+    process.stdout.listen((_) {}, onError: (_) {});
+    process.stderr.listen((_) {}, onError: (_) {});
+    return process;
+  }
 
   static bool _fileExists(String path) {
     try {

@@ -391,6 +391,7 @@ class QueueState extends AppState {
     String? sourceKey,
     int tmdbId = 0,
     String mediaType = '',
+    bool? completed,
   }) {
     writes.add((
       vodId: vod.vodId,
@@ -409,6 +410,7 @@ class QueueState extends AppState {
       sourceKey: sourceKey,
       tmdbId: tmdbId,
       mediaType: mediaType,
+      completed: completed,
     );
   }
 }

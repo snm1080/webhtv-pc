@@ -4976,6 +4976,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   ///   由代理注入，原始值转存 upstreamHeaders）；headers 非空即意味着播放器
   ///   必须自带 Header，而外部播放器带不了——这类结果留内置。蜘蛛侧代理
   ///   线路同理以 headers 是否为空为准，不按地址形态另判；
+  /// - 唯一例外：待播地址恰由**本站自己的包服务器**提供（origin 与本站
+  ///   `site.api` 逐字相等，见 [ExternalPlayers.isSiteServerTarget]）时，
+  ///   headers 不再构成阻挡——包内代理在服务端自带凭据，那份 header 对
+  ///   这类地址纯属冗余（手动外调只交 url、真机实测可播）。这不是放宽
+  ///   回环策略：[AppState.proxyDecision] 与 ProxyTargetPolicy 一律不动，
+  ///   别的回环/局域网地址哪怕同为 127.0.0.1、只是端口不同也不命中；
   /// - 地址是 http(s)（[ExternalPlayers.launch] 的输入契约；本地文件是
   ///   磁盘路径，天然被这一条挡住）。
   ///
@@ -4997,8 +5003,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     if (!state.autoExternalPlayer) return false;
     final executable = state.externalPlayerPath;
     if (executable == null) return false;
-    if (intent.headers.isNotEmpty) return false;
     final url = intent.url;
+    if (intent.headers.isNotEmpty &&
+        !ExternalPlayers.isSiteServerTarget(url, _siteApiFor(intent, state))) {
+      return false;
+    }
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       return false;
     }
@@ -5044,6 +5053,22 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       durationMs: preloadedDurationMs,
     );
     return true;
+  }
+
+  /// 本次播放所属站点的 `api`（分流闸门判「包服务器同源」用，见
+  /// [ExternalPlayers.isSiteServerTarget]）。
+  ///
+  /// 查法与本页重新解析时的站点口径一致：跨源续播先查记录所属配置的
+  /// 站点，再查当前生效源，最后按 key/名称兜底。都查不到返回 `null`，
+  /// 闸门按不命中处理、回落原判定——绝不因为查不到站点就放行。
+  String? _siteApiFor(PlaybackRequest intent, AppState state) {
+    final site =
+        (intent.sourceKey.isNotEmpty
+            ? state.siteForSourceKey(intent.sourceKey, intent.siteKey)
+            : null) ??
+        state.siteInActiveSource(intent.siteKey) ??
+        state.siteByKey(intent.siteKey);
+    return site?.api;
   }
 
   /// 给本次自动外挂装上退出监视：进程退出且代次/generation 都还是

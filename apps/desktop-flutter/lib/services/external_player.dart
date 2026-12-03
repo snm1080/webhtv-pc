@@ -263,6 +263,41 @@ ConvertTo-Json -InputObject \$result -Compress
         lower.startsWith('file://');
   }
 
+  /// 待播地址是否正好由「本站自己的包服务器」提供：[url] 的 origin
+  /// （scheme + host + 端口）与本站 `site.api` 的 origin **逐字相等**。
+  ///
+  /// 背景：dou 等包的网盘「代理」画质解析出的地址指向包自己的回环代理
+  /// （如 `http://127.0.0.1:2333/proxy/quark/...`），并附带一份 Cookie
+  /// header。包内代理在服务端自带凭据——手动外调只交 url 不带 header
+  /// 也能播（真机实测），这份 header 对这类地址纯属冗余。因此自动分流
+  /// 闸门对「同源于本站 api」的地址不再被 headers 挡下。
+  ///
+  /// 钥匙必须是**恰等于本站 api 的 origin**，不是「长得像回环/内网」：
+  /// 同为 127.0.0.1 的别的端口、别的服务一律不算；公网地址同理，只认
+  /// 与 api 同源。[siteApi] 带路径/尾斜杠先规范化再比；它不是 http(s)
+  /// 或解析不出 host 时按不命中处理。默认端口按 scheme 归一
+  /// （`http://example.com` 与 `http://example.com:80` 视为同源）。
+  static bool isSiteServerTarget(String url, String? siteApi) {
+    final apiOrigin = _httpOrigin(siteApi);
+    if (apiOrigin == null) return false;
+    final urlOrigin = _httpOrigin(url);
+    return urlOrigin != null && urlOrigin == apiOrigin;
+  }
+
+  /// 取 http(s) 地址的规范化 origin；非 http(s)、无 host、解析失败
+  /// 一律返回 null（调用方按不命中处理）。
+  static String? _httpOrigin(String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) return null;
+    final uri = Uri.tryParse(text);
+    if (uri == null) return null;
+    if (!uri.isScheme('http') && !uri.isScheme('https')) return null;
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty) return null;
+    // Uri.port 在未显式写端口时返回 scheme 的默认端口，两边口径一致。
+    return '${uri.scheme.toLowerCase()}://$host:${uri.port}';
+  }
+
   /// 是不是 MPC-BE（按可执行文件名判断，与探测表的登记一致）。
   ///
   /// 显示名是用户可改的（选择框允许改名），只有文件名可靠——改名成

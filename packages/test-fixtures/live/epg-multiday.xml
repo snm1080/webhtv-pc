@@ -5,16 +5,19 @@
     <display-name>CCTV1</display-name>
   </channel>
 
-  <programme start="20260929060000 +0800" stop="20260929090000 +0800" channel="cctv1">
+  <!-- 两组节目相隔 48 小时、时刻在 UTC 中午附近（20:00/23:00 +0800）：
+       常见时区下每组都恰好落在一个本地日内、两组恒为两个本地日，
+       与测试机时区无关。 -->
+  <programme start="20260929200000 +0800" stop="20260929210000 +0800" channel="cctv1">
     <title>第一天早间节目</title>
   </programme>
-  <programme start="20260929120000 +0800" stop="20260929130000 +0800" channel="cctv1">
+  <programme start="20260929230000 +0800" stop="20260929233000 +0800" channel="cctv1">
     <title>第一天午间节目</title>
   </programme>
-  <programme start="20260930060000 +0800" stop="20260930090000 +0800" channel="cctv1">
+  <programme start="20261001200000 +0800" stop="20261001210000 +0800" channel="cctv1">
     <title>第二天早间节目</title>
   </programme>
-  <programme start="20260930120000 +0800" stop="20260930130000 +0800" channel="cctv1">
+  <programme start="20261001230000 +0800" stop="20261001233000 +0800" channel="cctv1">
     <title>第二天午间节目</title>
   </programme>
 </tv>

@@ -1392,14 +1392,24 @@ class _ProgramList extends StatelessWidget {
       itemBuilder: (context, index) {
         final row = rows[index];
         if (row is String) {
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpace.md,
-              AppSpace.lg,
-              AppSpace.md,
-              AppSpace.xs,
+          // 组头固定 72 高（不低于节目行、且与字体度量无关）：混高行会让
+          // ListView 的惰性高度估算在某些平台上落在真实尽头之前，
+          // 滚到底时最后一行探出底栏净空；组头不低于节目行则估算只会
+          // 偏大、由滚动位置在本帧内钳回真实尽头，各平台几何一致。
+          return SizedBox(
+            height: 72,
+            child: Align(
+              alignment: Alignment.bottomLeft,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  AppSpace.md,
+                  0,
+                  AppSpace.md,
+                  AppSpace.sm,
+                ),
+                child: Text(row, style: theme.textTheme.titleSmall),
+              ),
             ),
-            child: Text(row, style: theme.textTheme.titleSmall),
           );
         }
         final program = row as EpgProgram;

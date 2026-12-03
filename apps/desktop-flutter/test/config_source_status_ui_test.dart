@@ -345,12 +345,10 @@ void main() {
         );
         // 新启动契约落点播区：先切回首页区——本条要点的「去点播逛逛」
         // 入口在首页空态上，后续几何断言仍以首页为前提。
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ShellDock),
-            matching: find.text('首页'),
-          ),
-        );
+        // （1024 宽下 dock 是图标模式、没有文字标签，用回调切换而非点文本。）
+        tester
+            .widget<ShellDock>(find.byType(ShellDock))
+            .onDestinationSelected(0);
         await tester.pumpAndSettle();
         final dock = tester.getRect(find.byType(ShellDock));
         final content = tester.getRect(contentViewport());

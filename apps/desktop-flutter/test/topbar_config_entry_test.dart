@@ -441,7 +441,8 @@ void main() {
     expect(find.byType(ConfigPage), findsNothing);
     expect(
       tester.widget<ShellDock>(find.byType(ShellDock)).selectedIndex,
-      ShellSection.home.index,
+      // 新启动契约的落点是点播区：切换框的当前行/取消不得把壳导航带走。
+      ShellSection.browse.index,
     );
   });
 

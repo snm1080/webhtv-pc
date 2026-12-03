@@ -264,6 +264,9 @@ void main() {
     );
     await mount();
     await settle(tester);
+    // 新启动契约落点播区：先切回首页，七页巡检仍从首页开始。
+    tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+    await settle(tester);
     Finder key(String value) => find.byKey(ValueKey(value));
     final bar = find.byType(GlassTopBar);
     final dock = find.byType(ShellDock);

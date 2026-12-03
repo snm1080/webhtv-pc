@@ -352,6 +352,9 @@ void main() {
       ),
     );
     await settleArt(tester);
+    // 新启动契约落点播区：先切回首页，验的仍是首页空态的玻璃内容。
+    tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+    await settleArt(tester);
     expect(find.byType(AppShell), findsOneWidget);
     expect(find.byKey(const ValueKey('home-empty-action')), findsWidgets);
     await _capture(tester, root, 'shell');

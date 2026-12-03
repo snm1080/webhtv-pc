@@ -582,6 +582,8 @@ void main() {
       final theme = ValueNotifier(Brightness.dark);
       addTearDown(theme.dispose);
       await mountFlowRoot(tester, fixture.state, theme: theme);
+      // 新启动契约落点播区：先切回首页，本条测的仍是首页发起的搜索来源。
+      await _choose(tester, 0);
       final root = tester.state(find.byType(AppShell));
       tester.widget<HomePage>(find.byType(HomePage)).onSearch('保留搜索来源');
       await settle(tester);
@@ -914,21 +916,24 @@ void main() {
           .widget<ShellDock>(find.byType(ShellDock))
           .onDestinationSelected;
       final clears = state.detailClears;
+      // 新启动契约在挂载时已直达一次点播（browseEntries 已含它）：本条
+      // 锁的是「快速重复回调只再进入一次」，与 detailClears 一样取基线。
+      final entries = state.browseEntries;
       callback(1);
       callback(1);
       await settle(tester);
       _expectRoot(tester, root, route, 1);
-      expect(state.browseEntries, 1);
+      expect(state.browseEntries, entries + 1);
       expect(state.detailClears, clears + 1);
       expect(state.detailResult, isNull);
       callback(1);
       await tester.pump();
-      expect(state.browseEntries, 1);
+      expect(state.browseEntries, entries + 1);
       await _source(tester, state);
       await tester.pumpWidget(const SizedBox.shrink());
       callback(1);
       await tester.pump(const Duration(seconds: 3));
-      expect(state.browseEntries, 1);
+      expect(state.browseEntries, entries + 1);
       expect(tester.takeException(), isNull);
     },
   );

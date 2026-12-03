@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="WebHTV-PC fixture">
+  <channel id="cctv1">
+    <display-name>CCTV-1 综合</display-name>
+    <display-name>CCTV1</display-name>
+  </channel>
+
+  <programme start="20260929060000 +0800" stop="20260929090000 +0800" channel="cctv1">
+    <title>第一天早间节目</title>
+  </programme>
+  <programme start="20260929120000 +0800" stop="20260929130000 +0800" channel="cctv1">
+    <title>第一天午间节目</title>
+  </programme>
+  <programme start="20260930060000 +0800" stop="20260930090000 +0800" channel="cctv1">
+    <title>第二天早间节目</title>
+  </programme>
+  <programme start="20260930120000 +0800" stop="20260930130000 +0800" channel="cctv1">
+    <title>第二天午间节目</title>
+  </programme>
+</tv>

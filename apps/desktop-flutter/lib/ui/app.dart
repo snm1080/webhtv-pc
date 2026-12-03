@@ -468,8 +468,10 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
-  // 启动落在首页（用户 2026-11-19 决策）：第一屏回答「今晚看什么」，不是「挑分类」。
-  ShellSection _section = ShellSection.home;
+  // 启动落在点播（用户 2026-12-03 决策，取代 2026-11-19 的「落在首页」）：
+  // 冷启动一律直达点播区。section 没有持久化恢复逻辑，落点只由这个
+  // 初值决定；App 内正常导航不受影响。
+  ShellSection _section = ShellSection.browse;
   Widget? _homeHeroBackdrop;
   String _settingsInitialCategory = SettingsCategory.preferences;
   Key _settingsEntryKey = UniqueKey();
@@ -548,6 +550,14 @@ class _AppShellState extends State<AppShell> {
       } finally {
         _loadStartupHomeIfNeeded();
       }
+    });
+    // 启动直达点播的入口动作：初始 section 就是 browse，「选中点播」
+    // 的导航回调不会被触发，这里在首帧后补走一次与用户点「点播」
+    // 完全相同的入口（`enterCurrentVod` + 守卫式 loadHome）。它与恢复
+    // 链收尾的首页补拉可能同时想发 loadHome，靠 loadHome 自身的
+    // runId 防 stale 与双方的 loading 守卫收敛，不会双拉。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _section == ShellSection.browse) _enterBrowse();
     });
     // 启动后台增量刷新各条配置（§7.5）：首帧之后才动网络，本地缓存先顶上；
     // 与上面的启动恢复并行，两者互不等待。

@@ -2479,6 +2479,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     }
     _skipPlanDurationMs = -1;
     setState(() => _loadError = null);
+    // 自动外挂分流：命中时本次播放交给外部播放器，不再走内置打开。
+    if (await _routeToExternalPlayer(intent, generation, sessionRevision)) {
+      return;
+    }
     final controller = _controller;
     if (widget.liveSession != null) _liveOpenInFlight = true;
     final policy = widget.state.playerOptions.openPolicy;
@@ -4556,7 +4560,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final queue = widget.queue;
     if (!_hasQueue || queue == null) return;
     if (_externalPlayerRunning != null) {
-      if (!await _confirmDropExternalPlayback() || !mounted) return;
+      // 自动外挂开启时换条目即按新地址重新 launch（见 _load 的分流），
+      // 不逐次弹确认；手动外调仍保留确认。
+      if (!widget.state.autoExternalPlayer &&
+          (!await _confirmDropExternalPlayback() || !mounted)) {
+        return;
+      }
       setState(() => _externalPlayerRunning = null);
     }
     final generation = _beginMediaTransition();
@@ -4908,6 +4917,74 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 回答一个问题——换集前要不要提醒用户「外部播放会断」。
   String? _externalPlayerRunning;
 
+  /// 自动外挂分流：「自动用外部播放器打开」开启时，在 [_load] 的内置打开
+  /// 之前判断本次结果能否交给已配置的外部播放器。返回 true = 本次播放已被
+  /// 外部播放器接管（或本次加载已被更新一代取代），[_load] 直接结束；
+  /// 返回 false = 不命中或启动失败，[_load] 照常走内置打开（行为与未开启
+  /// 开关时完全一致）。
+  ///
+  /// 命中条件（缺一不可）：
+  /// - 开关开启且已配置外部播放器（路径失效时 [ExternalPlayers.launch]
+  ///   会失败并回退，不必在这里先行剔除）；
+  /// - 本次结果的 headers 为空。入口不变量：带 Header 的结果已在决策层被
+  ///   [AppState.proxyDecision] 归一化为本地代理地址并清空 headers（Header
+  ///   由代理注入，原始值转存 upstreamHeaders）；headers 非空即意味着播放器
+  ///   必须自带 Header，而外部播放器带不了——这类结果留内置。蜘蛛侧代理
+  ///   线路同理以 headers 是否为空为准，不按地址形态另判；
+  /// - 地址是 http(s)（[ExternalPlayers.launch] 的输入契约；本地文件是
+  ///   磁盘路径，天然被这一条挡住）。
+  ///
+  /// 代理会话保活（beta 基底与旧基底的差异点）：本页在 [_load] 开头用
+  /// [AppState.captureProxySessionRelease] 领取了「页面释放时撤销本次
+  /// 会话」的责任，dispose 时会执行。外挂接管后必须把这份责任摘掉——
+  /// 否则用户关掉播放页，外部播放器里的代理流立刻被掐断。摘掉之后会话
+  /// 活到下一次播放解析（解析开头撤销旧会话）、预加载被接管、配置重挂或
+  /// 手动停止代理为止，与旧基底的边界一致。启动失败回退内置时把责任
+  /// 原样还给本页，内置播放的释放语义不变。
+  Future<bool> _routeToExternalPlayer(
+    PlaybackRequest intent,
+    int generation,
+    int sessionRevision,
+  ) async {
+    final state = widget.state;
+    if (!state.autoExternalPlayer) return false;
+    final executable = state.externalPlayerPath;
+    if (executable == null) return false;
+    if (intent.headers.isNotEmpty) return false;
+    final url = intent.url;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return false;
+    }
+    // 先摘释放责任再启动：启动期间页面若被关闭，dispose 不会误杀正在
+    // 交给外部播放器的会话。
+    final release = _releaseProxySession;
+    _releaseProxySession = null;
+    final result = await ExternalPlayers.launch(
+      executable: executable,
+      url: url,
+      starter: widget.externalPlayerStarter,
+    );
+    // 启动期间用户可能已换集/离开：本次加载已被新一代取代时什么都不做，
+    // 由新一代自己的 _load 决定播法（它若也命中会再 launch 一次）。
+    if (!mounted || generation != _mediaGeneration) return true;
+    if (!result.ok) {
+      // 回退内置：把会话释放责任还给本页。
+      _releaseProxySession = release;
+      state.log.info(
+        '自动外挂启动失败，回退内置播放：${result.error}',
+        scope: 'player',
+      );
+      return false;
+    }
+    // 与手动外调同一收尾：暂停内置，避免两个播放器同时出声。
+    unawaited(_controller.pause());
+    setState(() => _externalPlayerRunning = executable);
+    // 直播会话与内置打开成功时同一记账：标记本目标已在播（只是播在外部）。
+    widget.liveSession?.confirmPlayback(sessionRevision);
+    state.log.info('自动外挂：已用外部播放器打开', scope: 'player');
+    return true;
+  }
+
   /// 用外部本地播放器打开当前这一集。
   ///
   /// 入口只放在播放器页：外部播放器要的是**已经解析好的媒体地址**，而地址、
@@ -4944,6 +5021,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         savePlayer: widget.state.saveExternalPlayer,
         selectedPath: widget.state.externalPlayerPath,
         pathMissing: pathMissing,
+        autoExternalPlayer: widget.state.autoExternalPlayer,
+        onAutoExternalPlayerChanged: widget.state.setAutoExternalPlayer,
       ),
     );
     if (!mounted || chosen == null) return null;
@@ -5015,11 +5094,15 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final state = widget.state;
     // 外调播放依赖当前代理会话：换集会重建会话并撤掉 token，外部播放器随即
     // 断流。撤之前先把话说清楚，别让用户以为播放器自己崩了。
+    // 例外是自动外挂：开启即表示用户接受「换集 = 外部播放器换一集」，
+    // 新会话建好后 _load 会以新地址重新 launch，不再逐集弹确认。
     // 顺序在 `_beginMediaTransition()` **之前**：用户取消换集时不应该已经
     // 落了一次进度、并把旧一代的媒体回调判成过期。
     if (_externalPlayerRunning != null) {
-      final proceed = await _confirmDropExternalPlayback();
-      if (!mounted || !proceed) return;
+      if (!widget.state.autoExternalPlayer) {
+        final proceed = await _confirmDropExternalPlayback();
+        if (!mounted || !proceed) return;
+      }
       setState(() => _externalPlayerRunning = null);
     }
     final key = (flag: flag, index: episodeIndex, target: episode.url);

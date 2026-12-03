@@ -498,6 +498,14 @@ class _AppShellState extends State<AppShell> {
   /// 「重试」进行中：按钮置忙，避免连点触发重复探测。
   bool _restoringBridge = false;
 
+  /// 启动托管桥接恢复「尚未成功落定」的记录 id（`null` = 无此状态）。
+  ///
+  /// 托管记录的站点 api 在恢复落定前仍指向重启前的 adb 转发端口
+  /// （必然已失效，甚至可能已被别的进程占用）：恢复在途时置位，
+  /// 成功落定清除，失败保留。两个启动补拉触发点据此跳过对它的
+  /// loadHome（见 [_selectedSiteRestoreUnsettled]）。
+  int? _managedRestoreUnsettledRecordId;
+
   /// 加固壳解包流程是否已经开着：同一个站点连点、连选两次不许叠出第二个框。
   bool _shellUnpackFlowOpen = false;
 
@@ -595,11 +603,26 @@ class _AppShellState extends State<AppShell> {
     });
   }
 
+  /// 当前选中记录是否正是「恢复尚未成功落定」的托管桥接记录。
+  ///
+  /// 这类记录的站点 api 还指向重启前的 adb 转发端口，对它发 loadHome
+  /// 等于把死端口（或占用该端口的陌生进程）返回的内容当站点首页吃
+  /// 进去。恢复成功落定后标记已清除、补拉恢复正常；恢复失败则标记
+  /// 保留，死站点不再被启动补拉骚扰——横幅「重试」成功后有它自己的
+  /// 加载路径（[_loadSiteHomeAfterUserRetry]），不经这里。
+  bool get _selectedSiteRestoreUnsettled {
+    final recordId = _managedRestoreUnsettledRecordId;
+    if (recordId == null) return false;
+    final active = _state.activeRecord;
+    return active != null && active.id == recordId;
+  }
+
   void _enterBrowse() {
     _state.enterCurrentVod();
     _scheduleShellUnpackOffer();
     final site = _state.selectedSite;
     if (site == null ||
+        _selectedSiteRestoreUnsettled ||
         _state.homeResult != null ||
         _state.contentPhase == LoadPhase.loading) {
       return;
@@ -610,6 +633,7 @@ class _AppShellState extends State<AppShell> {
       if (_section != ShellSection.browse ||
           currentSite == null ||
           currentSite.key != site.key ||
+          _selectedSiteRestoreUnsettled ||
           _state.homeResult != null ||
           _state.contentPhase == LoadPhase.loading) {
         return;
@@ -628,10 +652,13 @@ class _AppShellState extends State<AppShell> {
   /// 数据、也没在加载时才发，post-frame 里再复查站点未被换掉；与用户
   /// 抢先切站点/进点播区的补调靠 `loadHome` 自身的 runId 防 stale 和
   /// 这里的 loading 守卫收敛，不另加重试（冷启宿主未就绪由 loadHome
-  /// 内部等待/重试兜底）。
+  /// 内部等待/重试兜底）。唯一的例外是托管桥接记录恢复失败：站点还
+  /// 停在死端口上，补拉只会把请求打进死端口，直接跳过（恢复成功时
+  /// 标记已清，本函数在 finally 里照常补拉刷新后的站点）。
   void _loadStartupHomeIfNeeded() {
     final site = _state.selectedSite;
     if (site == null ||
+        _selectedSiteRestoreUnsettled ||
         _state.homeResult != null ||
         _state.contentPhase == LoadPhase.loading) {
       return;
@@ -641,6 +668,7 @@ class _AppShellState extends State<AppShell> {
       final currentSite = _state.selectedSite;
       if (currentSite == null ||
           currentSite.key != site.key ||
+          _selectedSiteRestoreUnsettled ||
           _state.homeResult != null ||
           _state.contentPhase == LoadPhase.loading) {
         return;
@@ -1008,6 +1036,12 @@ class _AppShellState extends State<AppShell> {
         ? saved!.name.trim()
         : record.name;
     final address = saved == null ? '' : saved.profile.target;
+    // 恢复落定前先立标记：这条记录的站点 api 还指向旧转发端口，
+    // 启动补拉（`_enterBrowse` 首帧、`_loadStartupHomeIfNeeded`）在
+    // 标记清除前不许对它发 loadHome。本函数的同步前缀里置位——
+    // 调用方（启动恢复链）的首个 await 之前就已生效，首帧的
+    // `_enterBrowse` 抢跑时标记必已立住。
+    _managedRestoreUnsettledRecordId = record.id;
     // 1) 先按描述重连并刷新端点。不能只靠 activateConfigBySourceKey：记录可能
     //    已经是「生效配置」，那条路径会直接返回 true 而一次都不重连。
     final attached = await _state.reattachManagedRecord(record.id);
@@ -1052,6 +1086,9 @@ class _AppShellState extends State<AppShell> {
       _bridgeBanner = null;
       _bannerMemory = null;
     });
+    // 端点已刷新、配置已激活：恢复成功落定，清标记。启动恢复链
+    // finally 的补拉随即会对刷新后的站点正常发 loadHome。
+    _managedRestoreUnsettledRecordId = null;
     _state.log.info('已按已保存的安卓环境恢复管理型配置（${memory.sourceKey}）', scope: 'bridge');
     return true;
   }

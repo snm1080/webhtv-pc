@@ -74,6 +74,9 @@ class _FixtureEpgService extends EpgService {
   /// 以便在**同一个** AppState 上先正常后失败（避免并行两个 AppState 争用门源）。
   String? failForHost;
 
+  /// 实际读取的 EPG fixture（默认单日；跨天分组测试换多日版）。
+  String fixtureName = 'live/epg.xml';
+
   /// 记录每次实际加载的 URL，供断言「同一地址只拉一次 / 刷新会重拉」。
   final List<String> loadedUrls = [];
 
@@ -94,7 +97,7 @@ class _FixtureEpgService extends EpgService {
     }
     final stopwatch = Stopwatch()..start();
     final guide = parseXmlTv(
-      readFixture('live/epg.xml'),
+      readFixture(fixtureName),
       liveChannels: liveChannels,
       sourceName: sourceName,
     );
@@ -332,6 +335,31 @@ void main() {
     expect(find.text('午间新闻'), findsOneWidget);
     // 已结束节目置灰（标题仍可见）。
     expect(find.text('缺 stop 的节目'), findsOneWidget);
+  });
+
+  testWidgets('节目单按天分组并显示日期组头', (tester) async {
+    epgService.fixtureName = 'live/epg-multiday.xml';
+    await importLiveConfig();
+    await wrap(tester, LivePage(state: state, clock: fixedClock));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('详情与节目单 CCTV-1 综合'));
+    await tester.pumpAndSettle();
+
+    // 两天的节目各成一组：组头是「M月D日 周X」。具体日期随测试机时区
+    // 换算，只断言形态与组数（两组），不断言具体日期数字。
+    final dayHeaders = find.byWidgetPredicate(
+      (widget) =>
+          widget is Text &&
+          widget.data != null &&
+          RegExp(
+            r'^\d{1,2}月\d{1,2}日 周[一二三四五六日]$',
+          ).hasMatch(widget.data!),
+    );
+    expect(dayHeaders, findsNWidgets(2));
+    // 两天的节目都挂在各自组头之下渲染出来。
+    expect(find.text('第一天早间节目'), findsOneWidget);
+    expect(find.text('第二天午间节目'), findsOneWidget);
   });
 
   testWidgets('刷新节目单会重新拉取（§13.3「可刷新」）', (tester) async {

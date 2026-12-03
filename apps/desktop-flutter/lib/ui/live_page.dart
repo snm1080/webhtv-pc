@@ -16,6 +16,7 @@ import 'package:flutter/material.dart';
 
 import '../core/app_error.dart';
 import '../core/epg.dart';
+import '../core/following_calendar.dart';
 import '../core/live_catchup.dart';
 import '../core/protocol.dart';
 import '../services/live_service.dart';
@@ -605,7 +606,7 @@ class _SourceList extends StatelessWidget {
   }
 }
 
-/// 右侧：分组/频道树 + 频道线路预览。
+/// 左侧分组/频道树（定宽） + 中间频道详情（线路与节目单，占满剩余宽度）。
 class _PlaylistView extends StatefulWidget {
   const _PlaylistView({
     required this.playlist,
@@ -833,7 +834,10 @@ class _PlaylistViewState extends State<_PlaylistView> {
             builder: (context, constraints) => Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
+                // 频道列定宽：内容本身只有台标+台名+当前节目，
+                // 拉满整行只会留出一大片空白；节目单改占中间并吃满剩余宽度。
+                SizedBox(
+                  width: (constraints.maxWidth * .30).clamp(264.0, 400.0),
                   child: Column(
                     children: [
                       Padding(
@@ -943,8 +947,7 @@ class _PlaylistViewState extends State<_PlaylistView> {
                   ),
                 ),
                 const SizedBox(width: 1),
-                SizedBox(
-                  width: (constraints.maxWidth * .46).clamp(232.0, 340.0),
+                Expanded(
                   child: widget.preview == null
                       ? const Center(
                           child: Padding(
@@ -1335,7 +1338,23 @@ class _ChannelDetail extends StatelessWidget {
   }
 }
 
-/// 节目单列表：当前节目高亮，已播出置灰（§13.3「显示当前节目」）。
+/// 节目开始时刻所属的本地日期（与 [formatEpgTime] 同一时区口径：
+/// epoch 加本地时区偏移后取年月日）。
+DateTime _epgLocalDay(int epochMs) {
+  final local = DateTime.fromMillisecondsSinceEpoch(
+    epochMs,
+    isUtc: true,
+  ).add(DateTime.now().timeZoneOffset);
+  return DateTime.utc(local.year, local.month, local.day);
+}
+
+/// 节目单按天分组的组头文案，如 `9月29日 周二`
+/// （与追更日历同一套「M月D日 + 周几单字」风格）。
+String _epgDayLabel(DateTime day) =>
+    '${day.month}月${day.day}日 周${followingCalendarWeekdayLabel(day)}';
+
+/// 节目单列表：按天分组（组头为日期），当前节目高亮，
+/// 已播出置灰（§13.3「显示当前节目」）。
 class _ProgramList extends StatelessWidget {
   const _ProgramList({
     this.padding,
@@ -1355,11 +1374,35 @@ class _ProgramList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // 按天分组：programs 已按开始时间升序，本地日期一变就插入一个组头
+    // （String 行）；节目行保持原样（EpgProgram 行）。
+    final rows = <Object>[];
+    DateTime? currentDay;
+    for (final program in programs) {
+      final day = _epgLocalDay(program.startMs);
+      if (currentDay == null || day != currentDay) {
+        currentDay = day;
+        rows.add(_epgDayLabel(day));
+      }
+      rows.add(program);
+    }
     return ListView.builder(
       padding: padding,
-      itemCount: programs.length,
+      itemCount: rows.length,
       itemBuilder: (context, index) {
-        final program = programs[index];
+        final row = rows[index];
+        if (row is String) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(
+              AppSpace.md,
+              AppSpace.lg,
+              AppSpace.md,
+              AppSpace.xs,
+            ),
+            child: Text(row, style: theme.textTheme.titleSmall),
+          );
+        }
+        final program = row as EpgProgram;
         final live = program.isLiveAt(nowMs);
         final finished = program.isFinishedAt(nowMs);
         final color = live

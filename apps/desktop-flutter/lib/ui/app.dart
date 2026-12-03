@@ -539,7 +539,16 @@ class _AppShellState extends State<AppShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _maybeAutoPlayMedia());
     // 启动时恢复「上一次使用的配置」（Phase 10）。
     // 放到 post-frame 之后：不能在首帧前做网络请求，否则会把启动变慢。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restoreLastConfig());
+    // 恢复完成后顺带补一次首页拉取：`bootstrap` 只恢复选中站点、从不调
+    // `loadHome`，而 loadHome 的既有触发点全在用户动作上——恢复链跑完才
+    // 是「启动恢复完成」这个时点，见 [_loadStartupHomeIfNeeded]。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        await _restoreLastConfig();
+      } finally {
+        _loadStartupHomeIfNeeded();
+      }
+    });
     // 启动后台增量刷新各条配置（§7.5）：首帧之后才动网络，本地缓存先顶上；
     // 与上面的启动恢复并行，两者互不等待。
     WidgetsBinding.instance.addPostFrameCallback(
@@ -590,6 +599,37 @@ class _AppShellState extends State<AppShell> {
       final currentSite = _state.selectedSite;
       if (_section != ShellSection.browse ||
           currentSite == null ||
+          currentSite.key != site.key ||
+          _state.homeResult != null ||
+          _state.contentPhase == LoadPhase.loading) {
+        return;
+      }
+      unawaited(_state.loadHome(currentSite));
+    });
+  }
+
+  /// 启动恢复完成后补一次首页拉取（与 [_enterBrowse] 同口径守卫）。
+  ///
+  /// 上游是「独立首页/延迟加载」设计：`bootstrap` 经 `_attachSiteService`
+  /// 只恢复选中站点、从不调 `loadHome`；`loadHome` 的触发点全挂在用户
+  /// 动作上（切站点、进点播区、导入/切配置）。于是重启后停在首页区时
+  /// `_homeResult` 恒为 null、首页必现空白，必须手动点一下站点才加载
+  /// （2026-12-03 实测）。这里在恢复链收尾补唯一一次触发：只在还没
+  /// 数据、也没在加载时才发，post-frame 里再复查站点未被换掉；与用户
+  /// 抢先切站点/进点播区的补调靠 `loadHome` 自身的 runId 防 stale 和
+  /// 这里的 loading 守卫收敛，不另加重试（冷启宿主未就绪由 loadHome
+  /// 内部等待/重试兜底）。
+  void _loadStartupHomeIfNeeded() {
+    final site = _state.selectedSite;
+    if (site == null ||
+        _state.homeResult != null ||
+        _state.contentPhase == LoadPhase.loading) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final currentSite = _state.selectedSite;
+      if (currentSite == null ||
           currentSite.key != site.key ||
           _state.homeResult != null ||
           _state.contentPhase == LoadPhase.loading) {

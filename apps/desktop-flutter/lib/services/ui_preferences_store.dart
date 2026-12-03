@@ -201,6 +201,12 @@ class UiPreferencesStore {
   String? _externalPlayerPath;
   ExternalPlayerCatalog _externalPlayerCatalog = const ExternalPlayerCatalog();
 
+  /// 「自动外挂」开关的**显式**设置；null 表示从未设置过（默认关闭）。
+  ///
+  /// 与 [_externalPlayerPath] 分开存：路径回答「用哪个播放器」，这个开关回答
+  /// 「要不要自动把可外挂的播放交给它」，两者独立变化、独立缺席。
+  bool? _autoExternalPlayer;
+
   /// 播放参数的**显式**设置；null 表示从未设置过（用默认值）。
   ///
   /// Phase 9 起新增。默认值必须等价于 Phase 0–8 的行为，见
@@ -408,6 +414,9 @@ class UiPreferencesStore {
     final path = _externalPlayerPath?.trim() ?? '';
     return path.isEmpty ? null : _externalPlayerCatalog.resolveExecutable(path);
   }
+
+  /// 「自动外挂」是否开启；从未设置过 = 关闭。
+  bool get autoExternalPlayer => _autoExternalPlayer ?? false;
 
   List<ExternalPlayer> listExternalPlayers(List<ExternalPlayer> scanned) =>
       _externalPlayerCatalog.list(
@@ -736,6 +745,9 @@ class UiPreferencesStore {
           _externalPlayerPath = _externalPlayerCatalog.resolveExecutable(
             _externalPlayerPath,
           );
+          // 自动外挂：只接受 bool；非法值忽略（回落默认关闭）。
+          final autoExternal = ui['autoExternalPlayer'];
+          if (autoExternal is bool) _autoExternalPlayer = autoExternal;
         }
         // 顶层段（Phase 9）：与 `ui` 段同级，不能被 `ui` 是否存在影响。
         final player = decoded['player'];
@@ -1013,6 +1025,14 @@ class UiPreferencesStore {
         _externalPlayerCatalog.resolveExecutable(path?.trim()) ?? '';
     if (normalized == (_externalPlayerPath ?? '')) return Future.value(true);
     _externalPlayerPath = normalized.isEmpty ? null : normalized;
+    return _persist();
+  }
+
+  /// 记住「自动外挂」开关。显式切过才写盘（含 false），与
+  /// [rememberExternalPlayerPath] 同一口径。
+  Future<bool> rememberAutoExternalPlayer(bool enabled) {
+    if (_autoExternalPlayer == enabled) return Future.value(true);
+    _autoExternalPlayer = enabled;
     return _persist();
   }
 
@@ -1496,6 +1516,9 @@ class UiPreferencesStore {
         // 外部播放器：缺席 = 未配置（与按钮排版同一口径）。
         final externalPath = _externalPlayerPath;
         if (externalPath != null) ui['externalPlayerPath'] = externalPath;
+        // 自动外挂：显式切过才写（含 false），缺席 = 默认关闭。
+        final autoExternal = _autoExternalPlayer;
+        if (autoExternal != null) ui['autoExternalPlayer'] = autoExternal;
         if (!_externalPlayerCatalog.isEmpty) {
           ui['externalPlayers'] = _externalPlayerCatalog.toJson();
         }

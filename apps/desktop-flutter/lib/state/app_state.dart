@@ -2671,6 +2671,21 @@ class AppState extends ChangeNotifier
   /// 外部播放器是否已配置可用。
   bool get hasExternalPlayer => externalPlayerPath != null;
 
+  /// 「自动外挂」是否开启（默认关闭）。
+  ///
+  /// 开启后，播放结果不需要播放器自带 Header 时由播放器页自动分流到
+  /// [externalPlayerPath] 配置的外部播放器（见 PlayerPage 的分流判断）。
+  bool get autoExternalPlayer => _uiPreferences?.autoExternalPlayer ?? false;
+
+  /// 持久化「自动外挂」开关。
+  Future<bool> setAutoExternalPlayer(bool enabled) async {
+    final store = _uiPreferences;
+    if (store == null) return false;
+    final ok = await store.rememberAutoExternalPlayer(enabled);
+    _notifyIfAlive();
+    return ok;
+  }
+
   /// 持久化外部播放器路径。传空串等于清除配置。
   Future<bool> setExternalPlayerPath(String? path) async {
     final store = _uiPreferences;

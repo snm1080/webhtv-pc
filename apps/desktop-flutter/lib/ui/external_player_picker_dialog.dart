@@ -14,6 +14,8 @@ class ExternalPlayerPickerDialog extends StatefulWidget {
     this.selectedPath,
     this.pathMissing = false,
     this.blurBackdrop = true,
+    this.autoExternalPlayer,
+    this.onAutoExternalPlayerChanged,
   });
 
   final Future<List<ExternalPlayer>> Function() loadPlayers;
@@ -26,6 +28,11 @@ class ExternalPlayerPickerDialog extends StatefulWidget {
   final String? selectedPath;
   final bool pathMissing;
   final bool blurBackdrop;
+
+  /// 「自动外挂」开关的当前值；与 [onAutoExternalPlayerChanged] 一起提供时
+  /// 才在列表上方显示开关，两者缺一则不显示（保持对话框原有用途不变）。
+  final bool? autoExternalPlayer;
+  final Future<bool> Function(bool enabled)? onAutoExternalPlayerChanged;
 
   @override
   State<ExternalPlayerPickerDialog> createState() =>
@@ -44,12 +51,28 @@ class _ExternalPlayerPickerDialogState
   bool _editing = false;
   bool _saving = false;
   bool _loadFailed = false;
+  bool _autoExternal = false;
 
   @override
   void initState() {
     super.initState();
     _selectedPath = widget.selectedPath;
+    _autoExternal = widget.autoExternalPlayer ?? false;
     _load();
+  }
+
+  Future<void> _setAutoExternal(bool value) async {
+    final callback = widget.onAutoExternalPlayerChanged;
+    if (callback == null) return;
+    setState(() => _autoExternal = value);
+    final saved = await callback(value);
+    if (!mounted) return;
+    if (!saved) {
+      setState(() {
+        _autoExternal = !value;
+        _error = '设置保存失败，请重试。';
+      });
+    }
   }
 
   @override
@@ -229,6 +252,17 @@ class _ExternalPlayerPickerDialogState
                     const Padding(
                       padding: EdgeInsets.only(bottom: AppSpace.sm),
                       child: Text('上次配置的播放器已不在原路径，请编辑或重新选择。'),
+                    ),
+                  if (widget.onAutoExternalPlayerChanged != null)
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('自动用外部播放器打开'),
+                      subtitle: const Text(
+                        '播放地址不需要额外 Header 时，自动交给上面选中的播放器；'
+                        '需要 Header 的仍用内置播放。换集时会自动打开新的一集。',
+                      ),
+                      value: _autoExternal,
+                      onChanged: _setAutoExternal,
                     ),
                   if (_error != null) _errorText(),
                   Expanded(

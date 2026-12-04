@@ -469,6 +469,9 @@ Future<void> _mount(
     ),
   );
   await settle(tester);
+  // 新启动契约落点播区：先切回首页，本文件测的仍是首页起步的导航资源回收。
+  tester.widget<ShellDock>(find.byType(ShellDock)).onDestinationSelected(0);
+  await settle(tester);
   expect(find.byType(HomePage), findsOneWidget);
 }
 

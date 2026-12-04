@@ -9146,7 +9146,7 @@ class AppState extends ChangeNotifier
     String mediaType = '',
     // 显式完成标记：缺省 null = 由存储层按 position/duration 推导。
     // 只有「确知播完、但拿不到总时长」的调用方才传 true（如外挂播放
-    // 靠 MPC-BE 播完自关判完），不要拿它伪造进度数值。
+    // 靠播完自关契约判完），不要拿它伪造进度数值。
     bool? completed,
   }) {
     final database = _database;

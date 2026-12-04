@@ -311,6 +311,24 @@ ConvertTo-Json -InputObject \$result -Compress
     return fileName == 'mpc-be.exe' || fileName == 'mpc-be64.exe';
   }
 
+  /// 是不是 MPV（按可执行文件名判断，口径与 [isMpcBe] 一致；
+  /// 裸 `mpv` 是 Linux 探测表里的登记名）。
+  static bool isMpv(String executable) {
+    final fileName = executable
+        .trim()
+        .split(RegExp(r'[/\\]'))
+        .last
+        .toLowerCase();
+    return fileName == 'mpv.exe' || fileName == 'mpv';
+  }
+
+  /// 有「播完自关」命令行契约的播放器：MPC-BE 靠 `/play /close`、
+  /// MPV 靠 `--idle=no`（见 [launch]）。调用方靠这类播放器的进程
+  /// 退出推断「这一集播完了」；其他播放器的退出无法区分播完与
+  /// 手动关窗，不作数。
+  static bool supportsCloseWhenFinished(String executable) =>
+      isMpcBe(executable) || isMpv(executable);
+
   /// 启动播放器打开 [url]。
   ///
   /// 输入接受 http(s) 媒体地址、`file://` URI 与本地文件绝对路径
@@ -319,9 +337,9 @@ ConvertTo-Json -InputObject \$result -Compress
   /// PotPlayer 的 `potplayer://` 只是**远程地址**的原生协议包装：本地路径必须
   /// 给裸路径，`potplayer://D:\a.mkv` 会被当成 URL 的 host，路径直接丢。
   ///
-  /// [closeWhenFinished] 请求「播完自关」：目前只有 MPC-BE 有对应的命令行
-  /// 契约（`/play /close`，见实现处注释），其他播放器传了也只当没传，
-  /// argv 与未开启时逐字一致。
+  /// [closeWhenFinished] 请求「播完自关」：MPC-BE（`/play /close`）与
+  /// MPV（`--idle=no`）有对应的命令行契约（见实现处注释），其他播放器
+  /// 传了也只当没传，argv 与未开启时逐字一致。
   ///
   /// [onStarted] 把拉起的进程交回给调用方（用来等它退出）。缺省的启动
   /// 方式随之分岔：没人等退出时仍用 detached（进程与应用脱钩）；有人等
@@ -365,13 +383,19 @@ ConvertTo-Json -InputObject \$result -Compress
                 fileName == 'potplayermini.exe')
         ? 'potplayer://$target'
         : target;
-    // 「播完自关」只有 MPC-BE 有命令行契约：`/play` 保证加载后立即播放
-    // （否则它可能只把地址挂上不播），`/close` 让它在播完后自己退出——
-    // 调用方正是靠这个退出推断「这一集播完了」。开关写在目标之前，
-    // 与 MPC-BE 文档的 `mpc-be.exe [开关] [文件]` 顺序一致；其他播放器
-    // 没有等价开关，argv 保持原样。
-    final arguments = closeWhenFinished && isMpcBe(exe)
+    // 「播完自关」的命令行契约有两家：MPC-BE 的 `/play` 保证加载后立即
+    // 播放（否则它可能只把地址挂上不播），`/close` 让它在播完后自己
+    // 退出；MPV 本来就播完即退，但用户配置可能开 idle/keep-open 把它
+    // 留住，`--idle=no` 强制播完退出（命令行优先于配置文件）。调用方
+    // 正是靠这个退出推断「这一集播完了」。开关写在目标之前，与两家
+    // 各自的 `[开关] [文件]` 顺序一致；其他播放器没有等价开关，
+    // argv 保持原样。
+    final arguments = !closeWhenFinished
+        ? <String>[argument]
+        : isMpcBe(exe)
         ? <String>['/play', '/close', argument]
+        : isMpv(exe)
+        ? <String>['--idle=no', argument]
         : <String>[argument];
     try {
       final process = await (starter ??

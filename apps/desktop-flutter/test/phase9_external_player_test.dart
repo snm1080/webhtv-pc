@@ -443,13 +443,28 @@ void main() {
       expect(usedArgs, ['http://127.0.0.1:51234/p/token/YWJj']);
     });
 
-    test('其他播放器不吃播完自关：mpv argv 不变', () async {
+    test('MPV 播完自关：--idle=no 在目标之前', () async {
       List<String>? usedArgs;
       final result = await ExternalPlayers.launch(
         executable: r'D:\mpv\mpv.exe',
         url: 'http://127.0.0.1:51234/p/token/YWJj',
         exists: (_) => true,
         closeWhenFinished: true,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['--idle=no', 'http://127.0.0.1:51234/p/token/YWJj']);
+    });
+
+    test('MPV 未要求播完自关时 argv 与原来逐字一致', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\mpv\mpv.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
         starter: (_, arguments) async {
           usedArgs = arguments;
           return _FakeProcess();
@@ -511,6 +526,36 @@ void main() {
       expect(ExternalPlayers.isMpcBe(r'D:\mpc-be\vlc.exe'), isFalse);
       expect(ExternalPlayers.isMpcBe(r'D:\players\mpc-be64.exe.bak'), isFalse);
       expect(ExternalPlayers.isMpcBe(''), isFalse);
+    });
+
+    test('isMpv 只认文件名，Windows 与裸名都认', () {
+      expect(ExternalPlayers.isMpv(r'D:\mpv\mpv.exe'), isTrue);
+      expect(ExternalPlayers.isMpv(r'D:\players\MPV.EXE'), isTrue);
+      expect(ExternalPlayers.isMpv('/usr/bin/mpv'), isTrue);
+      expect(ExternalPlayers.isMpv(r'D:\mpv\mpv64.exe'), isFalse);
+      expect(ExternalPlayers.isMpv(r'D:\mpv\vlc.exe'), isFalse);
+      expect(ExternalPlayers.isMpv(''), isFalse);
+    });
+
+    test('supportsCloseWhenFinished 只认 MPC-BE 与 MPV', () {
+      expect(
+        ExternalPlayers.supportsCloseWhenFinished(r'C:\MPC-BE\mpc-be64.exe'),
+        isTrue,
+      );
+      expect(
+        ExternalPlayers.supportsCloseWhenFinished(r'D:\mpv\mpv.exe'),
+        isTrue,
+      );
+      expect(
+        ExternalPlayers.supportsCloseWhenFinished(r'D:\VLC\vlc.exe'),
+        isFalse,
+      );
+      expect(
+        ExternalPlayers.supportsCloseWhenFinished(
+          r'D:\PotPlayer\PotPlayerMini64.exe',
+        ),
+        isFalse,
+      );
     });
   });
 

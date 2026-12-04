@@ -4957,9 +4957,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 本集总时长（毫秒）；只有预载交接带下来时才有，其余时候为 null。
   int? _externalDurationMs;
 
-  /// 本次拉起的是不是 MPC-BE 的 `/close` 路径（播完自关）。时长不可得
-  /// 时，只有这条路径的退出能当作「播完」；其他播放器的退出无法区分
-  /// 播完与手动关窗，不接下一集。
+  /// 本次拉起的是不是「播完自关」契约路径（MPC-BE `/close`、MPV
+  /// `--idle=no`）。时长不可得时，只有这条路径的退出能当作「播完」；
+  /// 其他播放器的退出无法区分播完与手动关窗，不接下一集。
   bool _externalCloseWhenFinished = false;
 
   /// 自动外挂分流：「自动用外部播放器打开」开启时，在 [_load] 的内置打开
@@ -5016,7 +5016,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final release = _releaseProxySession;
     _releaseProxySession = null;
     // 自动分流的拉起与手动外调有两点不同（手动一律保持原样）：
-    // - 请求「播完自关」（仅 MPC-BE 生效，见 [ExternalPlayers.launch]）；
+    // - 请求「播完自关」（MPC-BE / MPV 生效，见 [ExternalPlayers.launch]）；
     // - 把进程要回来等它退出——播完连播只能靠这个信号，内置的
     //   `completed` 在外挂路径下永远不会来。
     Process? launchedProcess;
@@ -5059,7 +5059,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _armExternalWatch(
       process: launchedProcess,
       generation: generation,
-      closeWhenFinished: ExternalPlayers.isMpcBe(executable),
+      closeWhenFinished: ExternalPlayers.supportsCloseWhenFinished(executable),
       startPosition: intent.startPosition ?? preloadedStart ?? Duration.zero,
       durationMs: preloadedDurationMs,
     );
@@ -5219,8 +5219,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 播完的判据（防误跳优先）：
   /// - 已知总时长：估算位置（起播定位 + 墙钟时长）达到总时长的 85%
   ///   才算播完——用户中途关窗时估算位置停在中途，不会误跳；
-  /// - 不知总时长：只有 MPC-BE 的 `/close` 路径（播完才自关）把退出
-  ///   当播完；其他播放器的退出无法区分播完与手动关窗，不接。
+  /// - 不知总时长：只有「播完自关」路径（MPC-BE `/close`、MPV
+  ///   `--idle=no`，播完才退出）把退出当播完；其他播放器的退出无法
+  ///   区分播完与手动关窗，不接。
   void _onExternalPlayerExited() {
     final launchAt = _externalLaunchAt;
     final durationMs = _externalDurationMs;
@@ -5258,7 +5259,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       final full = Duration(milliseconds: durationMs);
       _recordExternalProgress(_request, full, full);
     } else {
-      // MPC-BE 播完自关判完：总时长未知，不伪造数值——显式传
+      // 播完自关判完：总时长未知，不伪造数值——显式传
       // completed，position/duration 沿起播记录口径。
       _recordExternalProgress(
         _request,

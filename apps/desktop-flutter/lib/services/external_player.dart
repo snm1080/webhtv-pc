@@ -312,14 +312,17 @@ ConvertTo-Json -InputObject \$result -Compress
   }
 
   /// 是不是 MPV（按可执行文件名判断，口径与 [isMpcBe] 一致；
-  /// 裸 `mpv` 是 Linux 探测表里的登记名）。
+  /// 裸 `mpv` 是 Linux 探测表里的登记名；`mpvnet.exe` 是 mpv.net
+  /// 前端的可执行名，它本质仍是 mpv，一并认）。
   static bool isMpv(String executable) {
     final fileName = executable
         .trim()
         .split(RegExp(r'[/\\]'))
         .last
         .toLowerCase();
-    return fileName == 'mpv.exe' || fileName == 'mpv';
+    return fileName == 'mpv.exe' ||
+        fileName == 'mpvnet.exe' ||
+        fileName == 'mpv';
   }
 
   /// 有「播完自关」命令行契约的播放器：MPC-BE 靠 `/play /close`、

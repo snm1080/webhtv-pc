@@ -532,6 +532,8 @@ void main() {
       expect(ExternalPlayers.isMpv(r'D:\mpv\mpv.exe'), isTrue);
       expect(ExternalPlayers.isMpv(r'D:\players\MPV.EXE'), isTrue);
       expect(ExternalPlayers.isMpv('/usr/bin/mpv'), isTrue);
+      expect(ExternalPlayers.isMpv(r'C:\Program Files\mpv.net\mpvnet.exe'), isTrue);
+      expect(ExternalPlayers.isMpv(r'D:\players\MPVNET.EXE'), isTrue);
       expect(ExternalPlayers.isMpv(r'D:\mpv\mpv64.exe'), isFalse);
       expect(ExternalPlayers.isMpv(r'D:\mpv\vlc.exe'), isFalse);
       expect(ExternalPlayers.isMpv(''), isFalse);
@@ -544,6 +546,12 @@ void main() {
       );
       expect(
         ExternalPlayers.supportsCloseWhenFinished(r'D:\mpv\mpv.exe'),
+        isTrue,
+      );
+      expect(
+        ExternalPlayers.supportsCloseWhenFinished(
+          r'C:\Program Files\mpv.net\mpvnet.exe',
+        ),
         isTrue,
       );
       expect(

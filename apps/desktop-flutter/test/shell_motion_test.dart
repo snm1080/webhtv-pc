@@ -137,6 +137,9 @@ void main() {
     tester,
   ) async {
     await mount(tester);
+    // 本 fork 冷启动落点播，先切回首页再验 hero 背景。
+    await select(tester, ShellSection.home);
+    await settle(tester);
     expect(find.byType(WallpaperBackdrop), findsOneWidget);
     final home = tester.widget<HomePage>(find.byType(HomePage));
     const artwork = SizedBox(key: ValueKey('test-hero-artwork'));

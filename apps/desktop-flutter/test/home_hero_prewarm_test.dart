@@ -29,7 +29,7 @@ import 'package:webhtv_pc/state/detail_recommendation_state.dart';
 import 'package:webhtv_pc/state/home_hero_session.dart';
 import 'package:webhtv_pc/ui/home_hero.dart';
 import 'package:webhtv_pc/ui/home_page.dart';
-import 'package:webhtv_pc/ui/app.dart' show AppShell;
+import 'package:webhtv_pc/ui/app.dart' show AppShell, ShellDock, ShellSection;
 import 'package:webhtv_pc/ui/startup_arguments.dart';
 import 'package:webhtv_pc/ui/theme.dart';
 
@@ -581,6 +581,11 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       });
       await _drainHeroCacheBarriers(tester, dir);
+      await tester.pump();
+      // 本 fork 冷启动落点播，先切回首页再验 hero 背景。
+      tester
+          .widget<ShellDock>(find.byType(ShellDock))
+          .onDestinationSelected(ShellSection.home.index);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       final first = tester.widget<HomePage>(find.byType(HomePage));

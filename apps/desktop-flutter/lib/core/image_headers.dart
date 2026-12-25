@@ -39,13 +39,11 @@ String normalizeByteimgHeic(String url) {
   final host = uri.host.toLowerCase();
   if (!host.endsWith('-sign.byteimg.com')) return url;
   if (!uri.path.toLowerCase().endsWith('.heic')) return url;
-  return uri
-      .replace(
-        host: host.replaceFirst('-sign.byteimg.com', '.byteimg.com'),
-        path: '${uri.path.substring(0, uri.path.length - 5)}.jpeg',
-        query: '',
-      )
-      .toString();
+  return Uri(
+    scheme: uri.scheme,
+    host: host.replaceFirst('-sign.byteimg.com', '.byteimg.com'),
+    path: '${uri.path.substring(0, uri.path.length - 5)}.jpeg',
+  ).toString();
 }
 
 /// Splits inline image directives from the URL that NetworkImage must request.

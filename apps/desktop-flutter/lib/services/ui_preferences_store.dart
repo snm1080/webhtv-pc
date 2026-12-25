@@ -53,6 +53,7 @@ import '../core/history_scope.dart';
 import '../core/history_view.dart';
 import '../core/danmaku_settings.dart';
 import '../core/danmaku_style.dart';
+import '../core/webdav_sync.dart';
 import '../core/doh_settings.dart';
 import '../core/following.dart';
 import '../core/live_settings.dart';
@@ -124,7 +125,10 @@ List<String> _normalizeSearchSiteKeys(Iterable<String> values) {
 }
 
 class UiPreferencesStore {
-  UiPreferencesStore({required this.path, LogService? log}) : _log = log;
+  UiPreferencesStore({required this.path, LogService? log, this.onPersisted})
+    : _log = log;
+
+  final void Function()? onPersisted;
 
   /// `settings.json` 的绝对路径（`AppPaths.settingsPath`）。
   final String path;
@@ -250,6 +254,7 @@ class UiPreferencesStore {
   /// Phase 9 P0-7 新增。与 `_danmakuSettings`（库地址/自动搜索）分开存：
   /// 一个是「去哪找弹幕」，一个是「怎么画」。
   DanmakuStyle? _danmakuStyle;
+  int? _danmakuDisplayUpdatedAt;
 
   /// 站点排序偏好的**显式**设置；null 表示从未设置过（配置顺序）。
   SiteOrderSettings? _siteOrder;
@@ -488,6 +493,18 @@ class UiPreferencesStore {
   /// 用户是否显式设置过弹幕显示样式。
   bool get hasExplicitDanmakuStyle => _danmakuStyle != null;
 
+  WebDavPreferences? get webDavPreferences {
+    final updatedAt = _danmakuDisplayUpdatedAt;
+    if (updatedAt == null) return null;
+    final style = danmakuStyle;
+    return WebDavPreferences(
+      enabled: style.enabled,
+      textScale: style.textScale,
+      opacity: style.opacity,
+      updatedAt: updatedAt,
+    );
+  }
+
   /// 生效的站点排序偏好。
   SiteOrderSettings get siteOrder =>
       _siteOrder ?? const SiteOrderSettings.defaults();
@@ -556,6 +573,7 @@ class UiPreferencesStore {
 
   /// 读取某个记忆键下的轨道选择；没有记录返回 null。
   TrackChoice? trackChoice(String key) => _trackChoices[key];
+  Map<String, TrackChoice> get trackChoices => Map.unmodifiable(_trackChoices);
 
   /// 从磁盘读取。文件不存在或解析失败时保持默认值并记日志（不阻塞启动）。
   Map<String, Object?> _aiIntegrationSettings = {};
@@ -574,6 +592,7 @@ class UiPreferencesStore {
   Future<void> load() async {
     var migrateMetaPipeline = false;
     var migrateImdbRating = false;
+    var migrateMultiPlatformRating = false;
     try {
       final file = File(path);
       if (!await file.exists()) {
@@ -713,6 +732,19 @@ class UiPreferencesStore {
               );
             }
           }
+          migrateMultiPlatformRating = _shouldMigrateMultiPlatformRating(ui);
+          if (migrateMultiPlatformRating) {
+            final rating = _metaPipeline!.ruleOf(MetaField.rating);
+            final missing = [
+              for (final source in MetaPipeline.multiPlatformRatingSources)
+                if (!rating.order.contains(source)) source,
+            ];
+            if (missing.isNotEmpty) {
+              _metaPipeline = _metaPipeline!.withRule(
+                rating.copyWith(order: [...rating.order, ...missing]),
+              );
+            }
+          }
           _metaOverrides = MetaOverrideStore.fromJson(ui['metaOverrides']);
           final aggregateVersions = ui['episodeAggregateVersions'];
           if (aggregateVersions is bool) {
@@ -800,6 +832,14 @@ class UiPreferencesStore {
         if (danmakuDisplay is Map && danmakuDisplay.isNotEmpty) {
           _danmakuStyle = DanmakuStyle.fromJson(danmakuDisplay);
         }
+        final displayUpdatedAt = decoded['danmakuDisplayUpdatedAt'];
+        _danmakuDisplayUpdatedAt =
+            displayUpdatedAt is int && displayUpdatedAt > 0
+            ? displayUpdatedAt
+            : !decoded.containsKey('danmakuDisplayUpdatedAt') &&
+                  _danmakuStyle != null
+            ? 1
+            : null;
         final siteOrder = decoded['siteOrder'];
         if (siteOrder is Map && siteOrder.isNotEmpty) {
           _siteOrder = SiteOrderSettings.fromJson(siteOrder);
@@ -852,7 +892,9 @@ class UiPreferencesStore {
         if (spiderDebugLog is bool) _spiderDebugLog = spiderDebugLog;
       }
       _loaded = true;
-      if (migrateMetaPipeline || migrateImdbRating) {
+      if (migrateMetaPipeline ||
+          migrateImdbRating ||
+          migrateMultiPlatformRating) {
         _persistMetaPipelineMigration();
       }
     } catch (error) {
@@ -913,6 +955,16 @@ class UiPreferencesStore {
     if (normalized == _themeMode) return true;
     _themeMode = normalized;
     return _persist();
+  }
+
+  Future<bool> replaceSearchKeywords(List<String> values) async {
+    final next = _dedupeKeywords(values.map((value) => value.trim()).toList());
+    final previous = _searchKeywords;
+    if (_listEquals(previous, next)) return true;
+    _searchKeywords = next;
+    if (await _persist()) return true;
+    if (identical(_searchKeywords, next)) _searchKeywords = previous;
+    return false;
   }
 
   /// 记住一次搜索关键词：提到最前、去重、裁剪到上限 10
@@ -1272,9 +1324,59 @@ class UiPreferencesStore {
   /// 记住弹幕显示样式。
   Future<bool> rememberDanmakuStyle(DanmakuStyle style) {
     if (_danmakuStyle == style) return Future.value(true);
+    final previous = danmakuStyle;
+    if (previous.enabled != style.enabled ||
+        previous.textScale != style.textScale ||
+        previous.opacity != style.opacity ||
+        (_danmakuDisplayUpdatedAt == null && style.isDefault)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final previousTime = _danmakuDisplayUpdatedAt ?? 0;
+      _danmakuDisplayUpdatedAt = now > previousTime ? now : previousTime + 1;
+    }
     _danmakuStyle = style;
     return _persist();
   }
+
+  Future<bool> applyWebDavPreferences(
+    WebDavPreferences incoming,
+    WebDavPreferences? before, {
+    bool Function()? isCancelled,
+  }) => _enqueuePersist(() {
+    if (isCancelled?.call() ?? false) {
+      throw const WebDavSyncException('SYNC_CANCELLED');
+    }
+    final current = webDavPreferences;
+    if (current?.enabled != before?.enabled ||
+        current?.textScale != before?.textScale ||
+        current?.opacity != before?.opacity ||
+        current?.updatedAt != before?.updatedAt) {
+      return false;
+    }
+    final next = danmakuStyle.copyWith(
+      enabled: incoming.enabled,
+      textScale: incoming.textScale,
+      opacity: incoming.opacity,
+    );
+    final result = writeSettingsSectionSync(
+      path: path,
+      writer: SettingsWriter.uiPreferences,
+      mutate: (root) {
+        if (next.isDefault) {
+          root.remove('danmakuDisplay');
+        } else {
+          root['danmakuDisplay'] = next.toJson();
+        }
+        root['danmakuDisplayUpdatedAt'] = incoming.updatedAt;
+        return true;
+      },
+    );
+    if (!result.ok) {
+      throw const WebDavSyncException('SETTINGS_WRITE_FAILED');
+    }
+    _danmakuStyle = next;
+    _danmakuDisplayUpdatedAt = incoming.updatedAt;
+    return true;
+  });
 
   /// 记住字幕源设置。
   Future<bool> rememberSubtitleSettings(SubtitleSettings settings) {
@@ -1406,6 +1508,21 @@ class UiPreferencesStore {
     });
   }
 
+  bool _shouldMigrateMultiPlatformRating(Map ui) {
+    final version = ui['multiPlatformRatingVersion'];
+    if (version is num && version >= 1) return false;
+    final rules = ui['metaPipeline'];
+    if (rules is! Map) return false;
+    final rating = rules[MetaField.rating.key];
+    if (rating is! Map) return false;
+    final order = rating['order'];
+    if (order is! List) return false;
+    return order.any((value) {
+      final source = MetaSourceKind.parse(value);
+      return source != null && MetaPipeline.supports(source, MetaField.rating);
+    });
+  }
+
   /// Startup migration patches only its owned metadata keys, leaving future
   /// settings and rule extensions intact. A failed write retries next load.
   bool _persistMetaPipelineMigration() {
@@ -1420,6 +1537,7 @@ class UiPreferencesStore {
         final version = ui['metaPipelineVersion'];
         final migrateSource = version is! num || version < 1;
         final migrateImdb = _shouldMigrateImdbRating(ui);
+        final migrateMultiPlatform = _shouldMigrateMultiPlatformRating(ui);
         final rawRules = ui['metaPipeline'];
         final rules = rawRules is Map
             ? Map<String, Object?>.from(rawRules)
@@ -1429,7 +1547,9 @@ class UiPreferencesStore {
             ? pipeline.withSourceFallbackAdded()
             : pipeline;
         final sourceChanged = !identical(migrated, pipeline);
-        if (!sourceChanged && !migrateImdb) return false;
+        if (!sourceChanged && !migrateImdb && !migrateMultiPlatform) {
+          return false;
+        }
         if (sourceChanged) {
           for (final field in MetaField.values.where(
             MetaPipeline.supportsSource,
@@ -1454,6 +1574,25 @@ class UiPreferencesStore {
             rules[MetaField.rating.key] = rating;
           }
           ui['imdbRatingVersion'] = 1;
+        }
+        if (migrateMultiPlatform) {
+          final rating = Map<String, Object?>.from(
+            rules[MetaField.rating.key] as Map,
+          );
+          final order = List<Object?>.from(rating['order'] as List);
+          final existing = <MetaSourceKind>{
+            for (final value in order)
+              ?MetaSourceKind.parse(value),
+          };
+          final missing = [
+            for (final source in MetaPipeline.multiPlatformRatingSources)
+              if (!existing.contains(source)) source.key,
+          ];
+          if (missing.isNotEmpty) {
+            rating['order'] = [...order, ...missing];
+            rules[MetaField.rating.key] = rating;
+          }
+          ui['multiPlatformRatingVersion'] = 1;
         }
         ui['metaPipeline'] = rules;
         root['ui'] = ui;
@@ -1507,6 +1646,7 @@ class UiPreferencesStore {
     'externalMetaEnabled',
     'metaPipelineVersion',
     'imdbRatingVersion',
+    'multiPlatformRatingVersion',
     'metaPipeline',
     'metaOverrides',
     'spiderDebugLog',
@@ -1583,6 +1723,7 @@ class UiPreferencesStore {
         if (externalMeta != null) ui['externalMetaEnabled'] = externalMeta;
         ui['metaPipelineVersion'] = 1;
         ui['imdbRatingVersion'] = 1;
+        ui['multiPlatformRatingVersion'] = 1;
         final pipeline = _metaPipeline;
         if (pipeline != null) ui['metaPipeline'] = pipeline.toJson();
         final overrides = _metaOverrides;
@@ -1628,9 +1769,8 @@ class UiPreferencesStore {
           for (final entry in previousUi.entries) {
             if (entry.key is String && !_ownedUiKeys.contains(entry.key)) {
               if (entry.key == 'navigationPlayback' && entry.value is Map) {
-                ui[entry.key as String] = Map<String, Object?>.from(
-                  entry.value as Map,
-                )
+                ui[entry.key
+                    as String] = Map<String, Object?>.from(entry.value as Map)
                   ..remove('waitForHigherPriority')
                   ..remove('matchTimeoutSeconds');
               } else {
@@ -1660,6 +1800,9 @@ class UiPreferencesStore {
           } else {
             root['danmakuDisplay'] = danmakuStyle.toJson();
           }
+        }
+        if (danmakuStyle != null || _danmakuDisplayUpdatedAt != null) {
+          root['danmakuDisplayUpdatedAt'] = _danmakuDisplayUpdatedAt;
         }
         final siteOrder = _siteOrder;
         if (siteOrder != null) root['siteOrder'] = siteOrder.toJson();
@@ -1723,6 +1866,7 @@ class UiPreferencesStore {
       _log?.error('保存 UI 偏好失败：${result.error}', scope: 'ui');
       return false;
     }
+    onPersisted?.call();
     return true;
   }
 }

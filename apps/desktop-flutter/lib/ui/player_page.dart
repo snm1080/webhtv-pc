@@ -11,11 +11,14 @@ import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart' show NativePlayer, Player;
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../core/app_error.dart';
+import '../core/media_spec.dart';
 import '../core/navigation_playback_target.dart';
 import '../services/navigation_playback_session.dart';
 import 'navigation_playback_candidates.dart';
@@ -27,8 +30,10 @@ import '../core/danmaku_settings.dart';
 import '../core/history_view.dart';
 import '../core/episode_aggregation.dart';
 import '../core/episode_preload.dart';
+import '../core/edited_hls_timeline.dart';
+import '../core/hls_ad_boundary_recovery.dart';
 import '../core/lut.dart';
-import '../core/mpv_properties.dart';
+import '../core/live_timeshift.dart';
 import '../core/osd_config.dart';
 import '../core/osd_diagnostics.dart';
 import '../core/osd_style.dart';
@@ -43,7 +48,12 @@ import '../core/playback_queue.dart';
 export '../core/playback_request.dart';
 import '../core/playback_repeat.dart';
 import '../core/player_buttons.dart';
+import '../core/push_parser.dart' show pushSiteKey;
 import '../core/player_options.dart';
+import '../core/anime4k.dart';
+import '../core/voice_enhancement.dart';
+import '../services/anime4k_service.dart';
+import 'player_enhancement_menu.dart';
 import '../core/player_tracks.dart';
 import '../core/protocol.dart';
 import '../core/seek_recovery.dart';
@@ -60,6 +70,7 @@ import '../core/tmdb_title.dart';
 import '../services/intro_skip/provider.dart';
 import '../services/intro_skip/registry.dart';
 import '../services/danmaku_auto_pick.dart';
+import '../services/danmaku_font_service.dart';
 import '../services/danmaku_library_service.dart';
 import '../services/danmaku_service.dart';
 import '../services/external_player.dart';
@@ -82,6 +93,7 @@ import '../services/karaoke/karaoke_controller.dart';
 import '../core/audio_ai/audio_ai.dart';
 import '../services/subtitle_service.dart';
 import '../core/ai_content/recommendation.dart';
+import 'danmaku_content_sheet.dart';
 import 'danmaku_engine_view.dart';
 import 'danmaku_settings_page.dart';
 import 'danmaku_settings_sheet.dart';
@@ -90,6 +102,8 @@ import 'player_context_menu.dart';
 import 'player_menu_popup.dart';
 import 'external_player_picker_dialog.dart';
 import 'player_controller.dart';
+import 'player_subtitle_tools.dart';
+import 'media_spec_badges.dart';
 import 'player_episode_panel.dart';
 import 'episode_version_dialog.dart';
 import 'player_queue_panel.dart';
@@ -109,6 +123,8 @@ import 'window_mode.dart';
 import 'tokens.dart';
 import 'toast.dart';
 part 'player_episode_preload.dart';
+part 'player_hls_recovery.dart';
+part 'player_live_timeshift.dart';
 part 'player_menu_sections.dart';
 part 'player_playback_params.dart';
 part 'player_subtitle_menu.dart';
@@ -279,6 +295,7 @@ class PlayerPage extends StatefulWidget {
     this.queue,
     this.queueItemKey,
     this.danmakuLoader,
+    this.playerFactory,
     this.onLiveSourceFallback,
     this.liveSession,
     this.externalPlayerStarter,
@@ -307,14 +324,22 @@ class PlayerPage extends StatefulWidget {
   /// 弹幕加载器；测试可注入替身，默认自建 [DanmakuService]。
   final DanmakuLoader? danmakuLoader;
 
+  final Player Function(PlayerCore core)? playerFactory;
+
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends State<PlayerPage> with WindowListener {
+class _PlayerPageState extends State<PlayerPage>
+    with WindowListener, WidgetsBindingObserver {
   /// LUT 预设仓库：应用级单例挂在 AppState 上，播放页/面板/设置页共用。
   LutStore get _lutStore => widget.state.lutStore;
   late PlayerController _controller;
+  bool _coreSwitching = false;
+  PlayerController? _coreSwitchController;
+  PlayerCore? _coreSwitchRetry;
+  ({PlaybackRequest request, bool playing})? _coreSwitchRestore;
+  bool _networkSampling = false;
   late PlaybackRequest _request;
   VoidCallback? _releaseProxySession;
   bool _playLinesRequested = false;
@@ -357,10 +382,18 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   final FocusNode _playerFocus = FocusNode(debugLabel: 'player');
   final FocusNode _controlsFocus = FocusNode(debugLabel: 'player controls');
   bool _keyboardTraversingControls = false;
+  bool _accessibleNavigation = false;
   bool _livePanelOpen = false;
   LiveChannel? _linePanelChannel;
   bool _linePanelFollowsPlaying = false;
   int _sessionRevision = 0;
+  LiveTimeshiftWindow? _timeshiftDragWindow;
+  int? _timeshiftDragEpoch;
+  bool? _timeshiftDragPlaying;
+  bool _timeshiftEofHandled = false;
+  _LiveTimeshiftEofIntent? _timeshiftEofIntent;
+  String? _timeshiftDemuxer;
+  DanmakuSource? _timeshiftDanmakuSource;
   bool _liveOpenInFlight = false;
   bool get _isLive =>
       widget.liveSession != null && widget.liveSession!.requestProgram == null;
@@ -390,6 +423,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   _SeekReopenEvidence? _seekReopenEvidence;
   bool _seekRecoveryExcluded = false;
   Timer? _recoveryTicker;
+  HlsAdBoundaryRecovery? _hlsGuard;
+  EditedHlsTimelineLookup? _hlsClock;
+  Timer? _hlsCacheTimer;
+  int _hlsSampleRevision = 0;
+  int _hlsSample = 0;
 
   /// 运行中引擎错误的确认闸门（§3.3）：位置真的停住才算播放失败。
   PlaybackErrorGate _errorGate = PlaybackErrorGate();
@@ -409,6 +447,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   List<TimedLyricLine> _karaokeLines = const [];
   bool _karaokeVisible = false;
   int _qualitySelectionRevision = 0;
+  int? _pendingQualitySelection;
   bool _fullscreen = false;
 
   /// 本页是否亲手把窗口切进了全屏。
@@ -638,6 +677,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 互相等（前一次的 open 还没放锁，后一次的 stop 已经排队），实测能把播放卡死。
   bool _reloadInFlight = false;
   Object? _seekReloadOwner;
+  Object? _refreshOwner;
+  Object? _refreshPauseOwner;
+  ({Duration? position, bool playing})? _refreshRestore;
 
   /// 重开期间用户又点了别处：只保留最后一次，由进行中的那一轮接力执行。
   Duration? _queuedSeekTarget;
@@ -710,6 +752,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 盖成旧值，出现「界面显示关、实际仍在归一」。串成一条链后，内核顺序与
   /// 用户操作顺序一致，最终值总等于最后一次操作的偏好。
   Future<void> _optionWriteQueue = Future<void>.value();
+  late final Anime4kService _anime4kService = Anime4kService(
+    cacheDirectory: widget.state.paths.cacheDir,
+  );
+  int _shownAnime4kFailureRevision = 0;
+  int _shownAudioEnhancementFailureRevision = 0;
 
   /// 本片的**手动**片头/片尾标记（用户可改，落 DB）。
   SkipSegments _skipSegments = const SkipSegments.none();
@@ -733,7 +780,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   int _episodePreloadRevision = 0;
   bool _episodeEarlyStarted = false;
   bool _episodeEndingStarted = false;
+  DateTime? _episodePreloadSeekCooldownUntil;
   int _preloadedIntroLandedMs = 0;
+  EpisodePreloadOpeningHandoff? _pendingPreloadedOpening;
   Object? _skipMediaIdentity;
   int _skipLookupEpoch = 0;
 
@@ -776,6 +825,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   /// 最近一次字幕错误提示是否已展示，避免每次 setState 重复弹提示。
   String? _lastShownSubtitleError;
+  final Map<String, SubtitleResolvedAsset> _resolvedSubtitleCandidates = {};
 
   // ---------------------------------------------------------------- 弹幕
 
@@ -788,6 +838,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   ({int revision, Duration target})? _danmakuSeek;
 
   void _onDanmakuSeek(Duration position) {
+    _markHlsSeek(
+      position,
+      _isSkipSeekJustNow() ? HlsAdSeekKind.automaticSkip : HlsAdSeekKind.manual,
+    );
     _clearCompletionProgress();
     if (mounted) {
       setState(() {
@@ -807,8 +861,30 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 已切集），此时 UI 不渲染任何标记。
   String? _danmakuSourceUrl;
 
-  /// 弹幕显示设置（开关/透明度/字号）。
+  /// 弹幕显示设置（持久化部分，时间偏移拆到 [_danmakuOffsetNotifier]）。
   DanmakuStyle _danmakuStyle = const DanmakuStyle();
+
+  /// 仅对当前播放会话生效的临时弹幕偏移（毫秒）；切集/换媒归零，不落盘。
+  final ValueNotifier<int> _danmakuOffsetNotifier = ValueNotifier<int>(0);
+
+  final _subtitleTools = PlayerSubtitleTools();
+  int get _subtitleDelayMs =>
+      _options.trackOffset(TrackOffsetKind.subtitle).milliseconds;
+
+  /// 弹幕、字幕内容弹层共用的实时播放位置。
+  final ValueNotifier<Duration> _danmakuPositionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
+
+  /// 已加载到引擎的外部弹幕字体家族名（null = 系统默认）。
+  String? _danmakuFontFamily;
+  int _danmakuFontGeneration = 0;
+
+  /// 弹幕选源代次：手动选源/搜索/本地导入/切集都会递增，阻断迟到的自动搜索覆盖。
+  int _danmakuSelectionGeneration = 0;
+
+  /// 叠加了当前会话临时偏移的生效样式。
+  DanmakuStyle get _effectiveDanmakuStyle =>
+      _danmakuStyle.copyWith(timeOffsetMs: _danmakuOffsetNotifier.value);
 
   String? _danmakuError;
   String? _lastShownDanmakuError;
@@ -866,7 +942,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   /// 屏显样式（P1-4）：字号缩放与整层不透明度。
   OsdStyle _osdStyle = OsdStyle.defaults;
-  double? _gestureRateBeforeLongPress;
+  bool _gestureSpeedActive = false;
+  bool _gestureSpeedEligible = false;
+  bool _windowFocused = true;
+  bool _appActive = true;
+  final Map<int, PointerDownEvent> _pressedPointers = {};
 
   /// 最近一次长按手势请求的倍速（仅供测试观测，生产代码不读）。
   double? _lastGestureSpeed;
@@ -909,7 +989,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       }
     }
     _danmakuLoader = widget.danmakuLoader ?? DanmakuService();
-    _danmakuStyle = widget.state.danmakuStyle;
+    _danmakuStyle = widget.state.danmakuStyle.withoutSessionOffset();
+    _danmakuOffsetNotifier.value = 0;
+    unawaited(_syncDanmakuFont(_danmakuStyle.fontKey));
     _subtitleStyle = widget.state.subtitleStyle;
     _osdStyle = widget.state.osdStyle;
     _options = widget.state.playerOptions;
@@ -920,6 +1002,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     );
     _controller = PlayerController(
       core: _playerCore,
+      player: widget.playerFactory?.call(_playerCore),
       observedMediaFormatFor: widget.state.proxyObservedFormatFor,
       observeEditedHlsTimelineFor: widget.state.observeEditedHlsTimelineFor,
       initialVolume: widget.state.hasExplicitPlayerVolume
@@ -931,6 +1014,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     )..addListener(_onControllerChanged);
     _bindGesturePlaybackStream();
     windowManager.addListener(this);
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_syncInitialFullscreen());
     widget.liveSession?.addListener(_onPlaybackSessionChanged);
     _osdNow = debugOsdClockOverride ?? DateTime.now();
@@ -944,6 +1028,16 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       _load();
       unawaited(_ensurePlayLines());
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final accessible = MediaQuery.accessibleNavigationOf(context);
+    if (_accessibleNavigation != accessible) {
+      _accessibleNavigation = accessible;
+      _touchControls();
+    }
   }
 
   @override
@@ -961,6 +1055,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     }
     if (oldWidget.liveSession != widget.liveSession) {
       oldWidget.liveSession?.removeListener(_onPlaybackSessionChanged);
+      oldWidget.liveSession?.cancelPendingTimeshift();
+      _timeshiftDanmakuSource = null;
       widget.liveSession?.addListener(_onPlaybackSessionChanged);
       _sessionRevision = widget.liveSession?.playbackRevision ?? 0;
     }
@@ -970,6 +1066,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       widget.queue?.addListener(_onQueueChanged);
     }
     if (oldWidget.request == widget.request &&
+        oldWidget.liveSession == widget.liveSession &&
         !queueChanged &&
         oldWidget.queueItemKey == widget.queueItemKey) {
       return;
@@ -983,7 +1080,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _playLinesRevision++;
     if (_hasQueue) {
       _queueRestorePosition = _request.startPosition;
-      _clearQueueMediaView();
+      _clearMediaView();
     }
     _sessionRevision = widget.liveSession?.playbackRevision ?? 0;
     _episodesCache = const [];
@@ -1165,6 +1262,24 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       });
       return;
     }
+    final next = session.request;
+    final sameChannel =
+        _request.siteKey == next.siteKey && _request.vodId == next.vodId;
+    if (sameChannel &&
+        session.requestIsTimeshiftReplaying &&
+        _liveSourceUrl != null) {
+      _timeshiftDanmakuSource = DanmakuSource(url: _liveSourceUrl!);
+    } else if (!sameChannel || session.requestProgram != null) {
+      _timeshiftDanmakuSource = null;
+    }
+    _timeshiftDragWindow = null;
+    _timeshiftDragEpoch = null;
+    _timeshiftDragPlaying = null;
+    _timeshiftEofHandled = false;
+    final restorePlaying = session.requestIsTimeshift
+        ? _liveTimeshiftRestorePlaying(session)
+        : null;
+    _timeshiftEofIntent = null;
     _beginMediaTransition();
     _sessionRevision = session.playbackRevision;
     setState(() {
@@ -1177,7 +1292,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     });
     final revision = _sessionRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && revision == _sessionRevision) unawaited(_load());
+      if (mounted &&
+          revision == _sessionRevision &&
+          session.isPlaybackCurrent(revision)) {
+        unawaited(_load(restorePlaying: restorePlaying));
+      }
     });
   }
 
@@ -1318,6 +1437,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       _navigationOpenRevoked = true;
       _navigationPlayingDeadline?.cancel();
       _mediaGeneration++;
+      _subtitleTools.clear();
       unawaited(_controller.cancelPendingOpen());
     }
     setState(() {});
@@ -1487,8 +1607,31 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   void _onControllerChanged() {
     if (!mounted) return;
+    _observeLiveTimeshift();
+    if (_controller.anime4kFailureRevision != _shownAnime4kFailureRevision) {
+      _shownAnime4kFailureRevision = _controller.anime4kFailureRevision;
+      final warning = _controller.anime4kFailureMessage;
+      if (warning != null) {
+        widget.state.log.warning(warning, scope: 'player');
+        _showPlayerMessage(warning, kind: ToastKind.error);
+      }
+    }
+    if (_controller.audioEnhancementFailureRevision !=
+        _shownAudioEnhancementFailureRevision) {
+      _shownAudioEnhancementFailureRevision =
+          _controller.audioEnhancementFailureRevision;
+      final warning = _controller.audioEnhancementFailureMessage;
+      if (warning != null) {
+        widget.state.log.warning(warning, scope: 'player');
+        _showPlayerMessage(warning, kind: ToastKind.error);
+      }
+    }
     _reportNavigationPlaying();
     _settleDragSeekTarget();
+    _subtitleTools.update(_controller, _subtitleDelayMs);
+    if (_danmakuPositionNotifier.value != _controller.position) {
+      _danmakuPositionNotifier.value = _controller.position;
+    }
     _audioAi?.update(
       position: _controller.position,
       playing: _controller.isPlaying && !_controller.isBuffering,
@@ -1503,6 +1646,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 再排一个 `_onCompleted()`。于是「唤醒后点继续播放」这种纯重建动作
     // 也会立即跳下一集。
     _trackPositionSample();
+    if (_observeEditedHls()) return;
     _maybeFinishReposition();
     _settleSeekRecovery();
     _observePlaybackError();
@@ -1711,13 +1855,20 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 代价是每集一轮查询（进程内缓存按集去重，播放过程中不重发）。
   void _maybeStartSkipLookup() {
     if (_skipLookupStarted) return;
+    final durationMs = _controller.duration.inMilliseconds;
+    final opening = _pendingPreloadedOpening;
+    if (opening != null) {
+      if (!_progressReady || durationMs <= 0) return;
+      _pendingPreloadedOpening = null;
+      applyPreloadedOpeningHandoff(opening, durationMs);
+      if (_skipLookupStarted) return;
+    }
     if (!_options.skipRemoteEnabled) return;
     final tmdb = _request.tmdb;
     if (tmdb == null || !tmdb.hasIdentity) return;
     final providers = buildIntroSkipProviders(_options.skipSources);
     if (providers.isEmpty) return;
     _skipLookupStarted = true;
-    final durationMs = _controller.duration.inMilliseconds;
     unawaited(
       _loadRemoteSkipSegments(
         SkipQuery(
@@ -2128,6 +2279,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   }) async {
     _invalidatePreparedEpisodeFrame();
     widget.state.cancelSkipPrefetch(clearCache: false);
+    _episodePreloadSeekCooldownUntil = _recoveryNow.add(
+      const Duration(milliseconds: episodePreloadSeekCooldownMs),
+    );
     if (_episodePreloadLeases.isNotEmpty) {
       widget.state.setEpisodePreloadPaused(true);
     }
@@ -2442,21 +2596,117 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     }
   }
 
+  Future<void> _switchPlayerCore(PlayerCore core) async {
+    if (!mounted || _coreSwitching || core == _playerCore) return;
+    final previous = _controller;
+    final recovery = _coreSwitchRetry == core ? _coreSwitchRestore : null;
+    final request = recovery?.request ?? _request;
+    final volume = previous.volumeState;
+    _endGestureSpeed();
+    final refreshing = _progressReady ? null : _refreshRestore;
+    final playing =
+        recovery?.playing ??
+        refreshing?.playing ??
+        (previous.isLoading || previous.isPlaying);
+    final unresolvedResume =
+        !_progressReady && previous.position == Duration.zero;
+    final position =
+        recovery?.request.startPosition ??
+        refreshing?.position ??
+        (unresolvedResume
+            ? request.startPosition ?? previous.position
+            : previous.position);
+    final live = _isLive || request.isLive;
+    setState(() => _coreSwitching = true);
+    _coreSwitchController = previous;
+    final generation = _beginMediaTransition(coreSwitch: true);
+    final restoredRequest = request.copyWith(
+      tmdb: request.tmdb,
+      startPosition: live ? null : position,
+      clearStartPosition: live,
+      clearResumeSeed: live || !unresolvedResume,
+    );
+    _coreSwitchRestore = (request: restoredRequest, playing: playing);
+    _coreSwitchRetry = core;
+    bool current() => mounted && generation == _mediaGeneration;
+    try {
+      await previous.cancelPendingOpen();
+      if (!current()) return;
+      final replacement = PlayerController(
+        core: core,
+        player: widget.playerFactory?.call(core),
+        observedMediaFormatFor: widget.state.proxyObservedFormatFor,
+        observeEditedHlsTimelineFor: widget.state.observeEditedHlsTimelineFor,
+        initialRate: previous.preferredRate,
+        initialVolume: volume.volume,
+        initialResumeVolume: volume.resumeVolume,
+        onVolumeChanged: _rememberVolume,
+        onSeek: _onDanmakuSeek,
+      );
+      previous.removeListener(_onControllerChanged);
+      _controller = replacement..addListener(_onControllerChanged);
+      _coreSwitchController = replacement;
+      _playerCore = core;
+      _networkSampling = false;
+      _bindGesturePlaybackStream();
+      previous.dispose();
+      _request = restoredRequest;
+      _coreSwitchRetry = null;
+      final options = widget.state.playerOptions.copyWith(playbackCore: core);
+      _options = options;
+      final saved = await widget.state.setPlayerOptions(options);
+      if (!current()) return;
+      if (!saved) {
+        _showPlayerMessage('默认播放核心保存失败，本次切换仍然生效。', kind: ToastKind.error);
+      }
+      await replacement.applyPlayerOptions(options);
+      if (!current()) return;
+      await _restorePlaybackRate(replacement);
+      if (!current()) return;
+      setState(() {});
+      await _load(coreSwitch: true);
+    } catch (error) {
+      if (!current()) return;
+      widget.state.log.warning('切换播放核心失败：$error', scope: 'player');
+      setState(() => _loadError = '切换到${core.label}失败，请重试或选择其他核心。');
+    } finally {
+      _coreSwitchController = null;
+      if (mounted) setState(() => _coreSwitching = false);
+    }
+  }
+
   Future<void> _load({
+    bool coreSwitch = false,
+    Object? refreshOwner,
     bool? restorePlaying,
     SeekRecovery? seekRecovery,
-    double? restoreRate,
+    HlsAdBoundaryRecovery? hlsRecovery,
     Duration? preloadedStart,
     int? preloadedDurationMs,
+    EpisodePreloadOpeningHandoff? preloadedOpening,
     _EpisodePreloadKey? keepEpisodePreload,
     Future<void> Function()? retryWithoutPreload,
     bool keepEpisodeSwitchFrame = false,
   }) async {
     if (!mounted) return;
+    final restore = _coreSwitchRestore;
+    coreSwitch =
+        coreSwitch &&
+        restore != null &&
+        restore.request.url == _request.url &&
+        restore.request.vodId == _request.vodId &&
+        restore.request.episodeName == _request.episodeName;
+    if (coreSwitch) {
+      restorePlaying ??= restore.playing;
+    } else {
+      _coreSwitchRestore = null;
+    }
     // 回退链上的重开保留次数；其余入口（重试、换集、换线路、续播）都是新一轮。
     if (!_fallbackPending) _fallbackAttempts = 0;
     _fallbackPending = false;
     final generation = _beginMediaTransition(
+      coreSwitch: coreSwitch,
+      refreshOwner: refreshOwner,
       seekRecovery: seekRecovery,
       keepEpisodePreload: keepEpisodePreload,
       keepEpisodeSwitchFrame: keepEpisodeSwitchFrame,
@@ -2468,6 +2718,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 若加载失败而不回滚，续播上下文（原集 + 原进度）就已丢失，
     // 用户看到的是「上一集失败 → 已经切到下一集」。
     final intent = _request;
+    _bindHlsRecovery(generation, hlsRecovery);
+    _pendingPreloadedOpening = preloadedOpening;
     _releaseProxySession = widget.state.captureProxySessionRelease(intent.url);
     final sessionRevision = _sessionRevision;
     // 轨道记忆的键里含线路与集，换集/换线路后必须重读，上一集的记忆绝不能带过来。
@@ -2508,6 +2760,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _watchNavigationPlaying();
     late PlayerLoadOutcome outcome;
     try {
+      if (intent.format != null || _timeshiftDemuxer != null) {
+        await _applyLiveTimeshiftFormat(controller, intent);
+      }
+      if (!mounted ||
+          generation != _mediaGeneration ||
+          !(widget.liveSession?.isPlaybackCurrent(sessionRevision) ?? true)) {
+        return;
+      }
       outcome = await controller.openWithRetry(
         intent.url,
         headers: intent.headers,
@@ -2515,18 +2775,25 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         flag: intent.playbackFlag,
         episodeName: intent.episodeName,
         isCurrent: () =>
-            mounted && generation == _mediaGeneration && _navigationOpenCurrent,
+            mounted &&
+            generation == _mediaGeneration &&
+            _navigationOpenCurrent &&
+            (widget.liveSession?.isPlaybackCurrent(sessionRevision) ?? true),
         // 起播定位跟着 open 一起下发（见 [PlayerController.open] 的 startAt）：
         // 打开后再 seek 会新建第二条连接，服务端只允许 1 条活动流。
         startAt: _startPositionForOpen(intent.startPosition ?? preloadedStart),
-        policy: retryWithoutPreload == null
+        play: restorePlaying != false,
+        policy: retryWithoutPreload == null && hlsRecovery == null
             ? policy
             : policy.copyWith(retryLimit: 0),
       );
     } finally {
       if (identical(controller, _controller)) _liveOpenInFlight = false;
     }
-    if (!mounted || generation != _mediaGeneration || !_navigationOpenCurrent) {
+    if (!mounted ||
+        generation != _mediaGeneration ||
+        !_navigationOpenCurrent ||
+        !(widget.liveSession?.isPlaybackCurrent(sessionRevision) ?? true)) {
       return;
     }
     if (_episodeSwitchFrame case final frame?) {
@@ -2599,7 +2866,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         return;
       }
       // 本地文件不走这条回退：directUrl 恒为 false，也没有「直播线路」可换。
-      if ((_isLive ||
+      if (!coreSwitch &&
+          refreshOwner == null &&
+          (_isLive ||
               (_request.directUrl &&
                   widget.onLiveSourceFallback != null &&
                   _request.flag == '直播线路')) &&
@@ -2618,7 +2887,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       // 关掉回退时**不能**引入任何 await**：失败收尾必须与接线前完全同步。
       // 多一次微任务让步就会让 `_loadError` 晚一帧落地，失败态三出口（重试/续播/
       // 下一集）在首帧看不到——`player_history_lines_test` 的同集重试用例当场红。
-      if (widget.state.playerOptions.failureFallback !=
+      if (!coreSwitch &&
+          refreshOwner == null &&
+          widget.state.playerOptions.failureFallback !=
               PlayerFailureFallback.off &&
           await _tryPlaybackFallback(outcome)) {
         return;
@@ -2669,15 +2940,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       return;
     }
     _reportNavigationPlaying();
-    if (restoreRate != null) {
-      await controller.setRate(restoreRate);
-      if (!mounted || generation != _mediaGeneration) return;
-    }
+    await _restorePlaybackRate(controller);
+    if (!mounted || generation != _mediaGeneration) return;
     if (restorePlaying == false) {
       await controller.pause();
       if (!mounted || generation != _mediaGeneration) return;
     }
     widget.liveSession?.confirmPlayback(sessionRevision);
+    _observeLiveTimeshift();
     // 进度恢复：仅对同一剧集且位置有效时执行（§10.3 播放恢复）。
     final start = _effectiveStartPosition();
     // 种子是**一次性交接**：无论重算成功与否，落定后都要清掉，否则下一次
@@ -2750,7 +3020,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       }
     }
     // 续播 seek 完成之后才允许自动跳片头/片尾（design/01 §3.1）。
+    _coreSwitchRestore = null;
     _progressReady = true;
+    if (hlsRecovery != null && identical(_hlsGuard, hlsRecovery)) {
+      hlsRecovery.fileLoaded(generation);
+      if (outcome.firstFrame != null) hlsRecovery.restarted(generation);
+    }
+    _observeEditedHls();
+    _maybeStartSkipLookup();
     _skipArmed = true;
     if (preloadedStart != null &&
         preloadedStart > Duration.zero &&
@@ -2990,11 +3267,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final generation = _mediaGeneration;
     final queueMedia = _hasQueue;
     bool isCurrent() =>
-        !queueMedia ||
-        (mounted &&
-            generation == _mediaGeneration &&
-            identical(request, _request) &&
-            identical(controller, _controller));
+        mounted &&
+        generation == _mediaGeneration &&
+        (!queueMedia || identical(request, _request)) &&
+        identical(controller, _controller);
     // 本集用户显式选过内嵌字幕轨，且那条轨真的在当前容器里：不再自动挂外挂字幕。
     // 两条路径都调 setSubtitleTrack，后到的会顶掉先到的，用户的选择不能赌时序。
     if (_hasResolvableRememberedSubtitle()) {
@@ -3003,7 +3279,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     }
     final subtitles = request.subtitles;
     if (queueMedia) {
-      controller.setExternalSubtitles(subtitles);
+      controller.setExternalSubtitles(subtitles, sourceLabel: '播放源');
       await controller.selectSubtitle(SubtitleOption.off);
       if (!isCurrent()) return;
     }
@@ -3014,6 +3290,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     if (!isCurrent()) return;
     controller.setExternalSubtitles(
       subtitles,
+      sourceLabel: '播放源',
       onDiscard: (sub, reason) => widget.state.log.warning(
         '字幕条目已丢弃 name=${sub.name} reason=$reason',
         scope: 'subtitle',
@@ -3156,24 +3433,41 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final controller = _controller;
     var url = candidate.url;
     var format = candidate.format;
+    final candidateKey = candidate.assetId.trim().isEmpty
+        ? ''
+        : '${candidate.providerId.trim()}|${candidate.assetId.trim()}';
+    SubtitleResolvedAsset? resolvedAsset;
     if (candidate.requiresResolve) {
-      // ASSRT 是两跳 + 可能 ZIP，落成本地文件后播放器才认得。
-      final asset = await _subtitleService(timeout: const Duration(seconds: 15))
-          .resolve(
-            candidate,
-            query: _subtitleQuery(),
-            settings: widget.state.subtitleSettings,
+      final cached = candidateKey.isEmpty
+          ? null
+          : _resolvedSubtitleCandidates[candidateKey];
+      if (cached != null && File(cached.path).existsSync()) {
+        resolvedAsset = cached;
+      } else {
+        if (cached != null) _resolvedSubtitleCandidates.remove(candidateKey);
+        // ASSRT 是两跳 + 可能 ZIP，落成本地文件后播放器才认得。
+        final asset =
+            await _subtitleService(timeout: const Duration(seconds: 15))
+                .resolve(
+                  candidate,
+                  query: _subtitleQuery(),
+                  settings: widget.state.subtitleSettings,
+                );
+        if (!mounted || generation != _mediaGeneration) return false;
+        if (asset == null) {
+          _showSubtitleError(
+            '字幕下载失败（${subtitleProviderLabel(candidate.providerId)}）',
           );
-      if (!mounted || generation != _mediaGeneration) return false;
-      if (asset == null) {
-        _showSubtitleError(
-          '字幕下载失败（${subtitleProviderLabel(candidate.providerId)}）',
-        );
-        return false;
+          return false;
+        }
+        resolvedAsset = asset;
       }
-      url = asset.path;
-      format = asset.format;
+      url = resolvedAsset.path;
+      format = resolvedAsset.format;
     }
+    final sourceLabel = candidate.providerId == 'local'
+        ? '本地文件'
+        : subtitleProviderLabel(candidate.providerId);
     final info = SubtitleInfo(
       url: url,
       name: candidate.title,
@@ -3181,19 +3475,21 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       format: format,
       flag: SubtitleInfo.selectionFlagDefault,
     );
-    controller.setExternalSubtitles(
+    final candidateOptions = externalSubtitleOptions(
       [info],
+      providerId: candidate.providerId,
+      sourceLabel: sourceLabel,
       onDiscard: (sub, reason) => widget.state.log.warning(
         '字幕候选被丢弃 name=${sub.name} reason=$reason',
         scope: 'subtitle',
       ),
     );
-    if (controller.externalOptions.isEmpty) {
+    if (candidateOptions.isEmpty) {
       _showSubtitleError('字幕候选格式不受支持');
       return false;
     }
     final ok = await controller.selectSubtitle(
-      controller.externalOptions.first,
+      candidateOptions.single,
       headers: _request.subtitleHeaders,
     );
     if (!mounted || generation != _mediaGeneration) return false;
@@ -3202,6 +3498,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       widget.state.log.warning('字幕加载失败 $error', scope: 'subtitle');
       if (error != null) _showSubtitleError(error);
       return false;
+    }
+    if (resolvedAsset != null && candidateKey.isNotEmpty) {
+      _resolvedSubtitleCandidates[candidateKey] = resolvedAsset;
     }
     if (remember) {
       await widget.state.rememberSubtitleMatch(
@@ -3239,7 +3538,15 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   Future<void> _configureDanmaku() async {
     // 换集/重新装配时先停旧直播会话：否则新一集没有直播源时，旧 ws
     // 仍会被当成「当前弹幕」，还会继续往新画面推流。
+    final generation = _mediaGeneration;
+    bool isCurrent() => mounted && generation == _mediaGeneration;
     await _teardownLiveSession('configure');
+    if (!isCurrent()) return;
+    if (widget.liveSession?.requestIsTimeshiftReplaying ?? false) return;
+    if (_timeshiftDanmakuSource case final source?) {
+      await _connectLiveDanmaku(source);
+      return;
+    }
     final sources = _request.danmaku;
     // 一次装载只该装配一次：这条日志让「同一 generation 出现两次」当场可见
     // （实测同一集会连跑两遍站源弹幕请求，白等 2–4 秒还多一条失败警告）。
@@ -3269,6 +3576,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       if (await _loadDanmakuSource(source, quiet: true, origin: 'configure')) {
         return;
       }
+      if (!isCurrent()) return;
     }
     await _autoSearchDanmaku();
   }
@@ -3322,8 +3630,22 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 播放结果没有弹幕时按设置搜索弹幕库（`design/02` §2.3）。
   Future<void> _autoSearchDanmaku() async {
     if (!widget.state.canAutoSearchDanmaku) return;
+    final site = widget.state.siteByKey(_request.siteKey);
+    if (site != null && !site.allowsAutoDanmaku) {
+      widget.state.log.debug(
+        '站点 ${_request.siteKey} 配置 danmaku=0，跳过自动弹幕搜索',
+        scope: 'danmaku',
+      );
+      return;
+    }
     final sources = widget.state.resolvedDanmakuSources.sources;
     if (sources.isEmpty) return;
+    final generation = _mediaGeneration;
+    final selectionGeneration = _danmakuSelectionGeneration;
+    bool isAutoOwned() =>
+        mounted &&
+        generation == _mediaGeneration &&
+        selectionGeneration == _danmakuSelectionGeneration;
     final query = _danmakuQuery();
     final memory = widget.state.danmakuMatchFor(
       siteKey: _request.siteKey,
@@ -3333,6 +3655,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     if (memory != null) {
       await _loadDanmakuSource(
         origin: 'auto:memory',
+        selectionGeneration: selectionGeneration,
         DanmakuSource(
           url: memory.url,
           name: memory.title,
@@ -3341,8 +3664,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       );
       return;
     }
-    final generation = _mediaGeneration;
     var entries = await _searchDanmakuEntries(sources, query);
+    if (!isAutoOwned()) return;
     // 阈值必须比较**实际检索用的片名**：用 AI 改名重搜后仍拿旧名打分，
     // 真名与原名不相似时真实命中会被 0.6 阈值丢掉。
     var matchQuery = query;
@@ -3352,7 +3675,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         siteKey: query.siteKey,
         vodId: query.vodId,
       );
-      if (!mounted || generation != _mediaGeneration) return;
+      if (!isAutoOwned()) return;
       if (title != null && title != query.title) {
         entries = await _searchDanmakuEntries(sources, query, title: title);
         if (entries.isNotEmpty) {
@@ -3366,7 +3689,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         }
       }
     }
-    if (!mounted || generation != _mediaGeneration) return;
+    if (!isAutoOwned()) return;
     // 阈值仍然前置过滤：低于阈值只说明「标题不像」，不能因为"恰好载得动"
     // 就把无关弹幕记成本集的匹配（记忆一旦写下会一直命中）。
     final ranked = rankDanmakuEntries(
@@ -3380,6 +3703,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final best = await autoLoadDanmakuCandidates(
       ranked: ranked,
       load: (entry) async {
+        if (!isAutoOwned()) return false;
         attempted++;
         return _loadDanmakuSource(
           DanmakuSource(
@@ -3389,11 +3713,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
           ),
           quiet: true,
           origin: 'auto:candidate',
+          selectionGeneration: selectionGeneration,
         );
       },
     );
+    if (!isAutoOwned()) return;
     if (best == null) {
-      if (!mounted) return;
       _showPlayerMessage('没有可用的弹幕来源（已尝试 $attempted 个）');
       return;
     }
@@ -3417,6 +3742,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 筛选与分组都在对话框里（`danmaku_search_dialog.dart`）：播放页只负责
   /// 「把当前在用的源和本集查询递进去」以及「选中之后的那条链」。
   Future<void> _showDanmakuSearch() async {
+    final generation = _mediaGeneration;
     final selected = await showDanmakuSearchDialog(
       blurBackdrop: false,
       context: context,
@@ -3425,7 +3751,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       initialKeyword: _request.vodName,
       currentUrl: _danmakuSourceUrl,
     );
-    if (selected == null || !mounted) return;
+    if (selected == null || !mounted || generation != _mediaGeneration) return;
+    final selectionGeneration = ++_danmakuSelectionGeneration;
+    await _teardownLiveSession('danmaku-search');
+    if (!mounted || generation != _mediaGeneration) return;
     await _loadDanmakuSource(
       DanmakuSource(
         url: selected.url,
@@ -3433,6 +3762,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         source: selected.providerId,
       ),
       origin: 'search:selected',
+      selectionGeneration: selectionGeneration,
     );
     await widget.state.learnBusinessTitle(
       rawTitle: _request.vodName,
@@ -3459,15 +3789,26 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   /// 连接直播弹幕（§13.1「直播弹幕」）。
   Future<void> _connectLiveDanmaku(DanmakuSource source) async {
+    if (widget.liveSession?.requestIsTimeshiftReplaying ?? false) {
+      _timeshiftDanmakuSource = source;
+      return;
+    }
+    final generation = _mediaGeneration;
+    bool isCurrent() => mounted && generation == _mediaGeneration;
     await _teardownLiveSession('replace');
+    if (!isCurrent()) return;
     _liveSourceUrl = source.url;
     widget.state.log.info(
       '直播弹幕连接 url=${redactUrl(source.url)} name=${source.displayName}',
       scope: 'danmaku',
     );
     final session = LiveDanmakuSession(
-      onEvent: _onLiveEvent,
-      onMessage: _onLiveMessage,
+      onEvent: (event) {
+        if (isCurrent()) _onLiveEvent(event);
+      },
+      onMessage: (message) {
+        if (isCurrent()) _onLiveMessage(message);
+      },
     );
     _liveSession = session;
     _liveStatus = '连接中';
@@ -3475,8 +3816,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     try {
       await session.connect(source.url);
       // 渲染时钟：让屏幕上已有的弹幕在没有新消息时也能继续移动、到期消失。
-      _startLiveTicker();
+      if (isCurrent() && identical(session, _liveSession)) _startLiveTicker();
     } catch (error) {
+      if (!isCurrent() || !identical(session, _liveSession)) return;
       _liveStatus = null;
       _danmakuError = describeDanmakuFailure(error);
       widget.state.log.warning(
@@ -3596,10 +3938,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     DanmakuSource source, {
     bool quiet = false,
     String origin = 'unknown',
+    int? selectionGeneration,
   }) async {
-    final generation = _hasQueue ? _mediaGeneration : null;
+    final generation = _mediaGeneration;
     bool isCurrent() =>
-        mounted && (generation == null || generation == _mediaGeneration);
+        mounted &&
+        generation == _mediaGeneration &&
+        (selectionGeneration == null ||
+            selectionGeneration == _danmakuSelectionGeneration);
     final stopwatch = Stopwatch()..start();
     try {
       final document = await _danmakuLoader.load(
@@ -3658,16 +4004,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     );
   }
 
-  /// 先开页签式弹层调显示参数、切本集弹幕源；返回三态决定下一步。
-  ///
-  /// 弹层里的显示项都经 [_applyDanmakuStyle] 立即应用并落盘；源切换也已经在
-  /// 弹层内完成，所以这里不再有「应用一次」的步骤。
+  /// 先开页签式弹层调显示参数、切本集弹幕源；返回下一步动作。
   Future<void> _openDanmakuQuickSettings() async {
     final resolved = widget.state.resolvedDanmakuSources;
+    final fonts = widget.state.listDanmakuFontsSync();
     _danmakuSheetGeneration = _mediaGeneration;
     final action = await showDanmakuSettingsSheet(
       context,
-      style: _danmakuStyle,
+      style: _effectiveDanmakuStyle,
       onChanged: _applyDanmakuStyle,
       sourceView: DanmakuSourceView(
         sources: _request.danmaku,
@@ -3684,6 +4028,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         libraryTotal: resolved.sources.length,
       ),
       onSelectSource: _selectDanmakuSourceForSheet,
+      fonts: fonts,
+      onImportFont: _importDanmakuFontForSheet,
     );
     _danmakuSheetGeneration = null;
     if (!mounted) return;
@@ -3692,8 +4038,102 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         await _openDanmakuSettingsPage();
       case DanmakuSheetAction.openSearch:
         await _showDanmakuSearch();
+      case DanmakuSheetAction.openContent:
+        await _openDanmakuContent();
+      case DanmakuSheetAction.openLocalFile:
+        await _pickLocalDanmakuFile();
       case DanmakuSheetAction.closed:
         break;
+    }
+  }
+
+  Future<DanmakuFontEntry?> _importDanmakuFontForSheet() async {
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: '选择弹幕字体文件',
+        type: FileType.custom,
+        allowedExtensions: const ['ttf', 'otf', 'ttc'],
+      );
+      final path = file?.path;
+      if (path == null || path.isEmpty) return null;
+      final entry = await widget.state.importDanmakuFont(path);
+      return entry;
+    } catch (error) {
+      widget.state.log.warning('导入弹幕字体失败 $error', scope: 'danmaku');
+      if (mounted) {
+        _showPlayerMessage('导入字体失败：$error', kind: ToastKind.error);
+      }
+      return null;
+    }
+  }
+
+  Future<void> _syncDanmakuFont(String fontKey) async {
+    final key = fontKey.trim();
+    final generation = ++_danmakuFontGeneration;
+    if (key.isEmpty) {
+      if (mounted && _danmakuFontFamily != null) {
+        setState(() => _danmakuFontFamily = null);
+      }
+      return;
+    }
+    final family = await widget.state.loadDanmakuFont(key);
+    if (!mounted || generation != _danmakuFontGeneration) return;
+    if (_danmakuFontFamily != family) {
+      setState(() => _danmakuFontFamily = family);
+    }
+  }
+
+  /// 打开弹幕内容浏览/搜索/跟随/跳播弹层。
+  Future<void> _openDanmakuContent() async {
+    if (_danmakuItems.isEmpty) {
+      _showPlayerMessage('当前未加载弹幕');
+      return;
+    }
+    _danmakuPositionNotifier.value = _controller.position;
+    await showDanmakuContentSheet(
+      context,
+      items: _danmakuItems,
+      positionListenable: _danmakuPositionNotifier,
+      durationMs: _controller.duration.inMilliseconds,
+      timeOffsetListenable: _danmakuOffsetNotifier,
+      onSeek: (target) => unawaited(_controller.seek(target)),
+    );
+  }
+
+  /// 选择本地 XML/TXT 弹幕文件并立即载入当前播放。
+  Future<void> _pickLocalDanmakuFile() async {
+    final generation = _mediaGeneration;
+    String? path;
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: '选择本地弹幕文件',
+        type: FileType.custom,
+        allowedExtensions: const ['xml', 'txt'],
+      );
+      path = file?.path;
+    } catch (error) {
+      widget.state.log.warning('选择本地弹幕文件失败 $error', scope: 'danmaku');
+      if (mounted) {
+        _showPlayerMessage('选择本地弹幕失败：$error', kind: ToastKind.error);
+      }
+      return;
+    }
+    if (path == null ||
+        path.isEmpty ||
+        !mounted ||
+        generation != _mediaGeneration) {
+      return;
+    }
+    final selectionGeneration = ++_danmakuSelectionGeneration;
+    await _teardownLiveSession('danmaku-local');
+    if (!mounted || generation != _mediaGeneration) return;
+    final ok = await _loadDanmakuSource(
+      DanmakuSource(url: path, name: p.basename(path), source: 'local'),
+      origin: 'local:picked',
+      selectionGeneration: selectionGeneration,
+    );
+    if (ok && mounted) {
+      _showPlayerMessage('已载入本地弹幕：${p.basename(path)}');
     }
   }
 
@@ -3712,6 +4152,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         error: '本集已切换，请重新打开弹幕设置',
       );
     }
+    final selectionGeneration = ++_danmakuSelectionGeneration;
     if (source.isLive) {
       // 直播分支不经过 _loadDanmakuSource；不复位点播状态，旧弹幕会继续
       // 和直播弹幕一起被 DanmakuOverlay 渲染。
@@ -3739,7 +4180,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 点播分支不经过直播会话；不先停掉会继续推流并渲染到新弹幕上。
     await _teardownLiveSession('danmaku-switch');
     if (mounted) setState(() {});
-    final ok = await _loadDanmakuSource(source, origin: 'sheet:switch');
+    final ok = await _loadDanmakuSource(
+      source,
+      origin: 'sheet:switch',
+      selectionGeneration: selectionGeneration,
+    );
     return DanmakuSourceLoadOutcome(
       ok: ok,
       currentUrl: _danmakuSourceUrl,
@@ -3761,22 +4206,32 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       ),
     );
     if (!mounted) return;
-    setState(() => _danmakuStyle = widget.state.danmakuStyle);
+    final synced = widget.state.danmakuStyle.withoutSessionOffset();
+    setState(() => _danmakuStyle = synced);
+    unawaited(_syncDanmakuFont(synced.fontKey));
   }
 
-  /// 应用并持久化弹幕显示样式。
+  /// 应用并持久化弹幕显示样式（时间偏移仅留在当前播放会话，不写盘）。
   ///
   /// 写盘失败只记日志：当前会话的显示效果已经生效，不因为磁盘问题回滚。
   void _applyDanmakuStyle(DanmakuStyle next) {
     if (!mounted) return;
-    setState(() => _danmakuStyle = next);
-    unawaited(
-      widget.state.setDanmakuStyle(next).then((ok) {
-        if (!ok) {
-          widget.state.log.warning('保存弹幕显示设置失败', scope: 'player');
-        }
-      }),
-    );
+    final previous = _danmakuStyle;
+    final persistent = next.withoutSessionOffset();
+    _danmakuOffsetNotifier.value = next.timeOffsetMs;
+    setState(() => _danmakuStyle = persistent);
+    if (persistent.fontKey != previous.fontKey) {
+      unawaited(_syncDanmakuFont(persistent.fontKey));
+    }
+    if (persistent != previous) {
+      unawaited(
+        widget.state.setDanmakuStyle(persistent).then((ok) {
+          if (!ok) {
+            widget.state.log.warning('保存弹幕显示设置失败', scope: 'player');
+          }
+        }),
+      );
+    }
   }
 
   /// 字幕菜单：外挂 / 内嵌 / 关闭（§13.3「字幕可开启和关闭」）。
@@ -4184,10 +4639,35 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   }
 
   int _beginMediaTransition({
+    bool coreSwitch = false,
+    Object? refreshOwner,
     SeekRecovery? seekRecovery,
     _EpisodePreloadKey? keepEpisodePreload,
     bool keepEpisodeSwitchFrame = false,
   }) {
+    _clearHlsRecovery();
+    final interruptedRefresh =
+        _refreshOwner != null &&
+        !identical(_refreshOwner, refreshOwner) &&
+        (identical(_refreshPauseOwner, _refreshOwner) ||
+            _controller.hasPendingNativeOpen ||
+            _controller.subtitleBusy);
+    _refreshOwner = refreshOwner;
+    if (refreshOwner == null) _refreshRestore = null;
+    _danmakuSelectionGeneration++;
+    if (!coreSwitch && refreshOwner == null) {
+      _danmakuOffsetNotifier.value = 0;
+    }
+    _pendingQualitySelection = null;
+    _loadError = null;
+    _controller.invalidateMediaSpecs(notify: false);
+    final interruptedCoreSwitch =
+        !coreSwitch && identical(_controller, _coreSwitchController);
+    if (!coreSwitch) {
+      _coreSwitchController = null;
+      _coreSwitchRetry = null;
+      _coreSwitchRestore = null;
+    }
     _invalidatePreparedEpisodeFrame();
     if (!keepEpisodeSwitchFrame) _clearEpisodeSwitchFrame();
     widget.state.setEpisodePreloadPaused(true);
@@ -4227,18 +4707,23 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _skipArmed = false;
     _saveTimer?.cancel();
     _saveTimer = null;
-    if ((widget.liveSession != null || _hasQueue) &&
-        (_liveOpenInFlight ||
-            _controller.hasPendingNativeOpen ||
-            (_hasQueue && _controller.subtitleBusy))) {
+    if (!coreSwitch &&
+        (interruptedCoreSwitch ||
+            interruptedRefresh ||
+            ((widget.liveSession != null || _hasQueue) &&
+                (_liveOpenInFlight ||
+                    _controller.hasPendingNativeOpen ||
+                    (_hasQueue && _controller.subtitleBusy))))) {
       final previous = _controller;
       final volume = previous.volumeState;
-      final rate = previous.rate;
+      _endGestureSpeed();
       previous.removeListener(_onControllerChanged);
       _controller = PlayerController(
         core: _playerCore,
+        player: widget.playerFactory?.call(_playerCore),
         observedMediaFormatFor: widget.state.proxyObservedFormatFor,
         observeEditedHlsTimelineFor: widget.state.observeEditedHlsTimelineFor,
+        initialRate: previous.preferredRate,
         initialVolume: volume.volume,
         initialResumeVolume: volume.resumeVolume,
         onVolumeChanged: _rememberVolume,
@@ -4250,7 +4735,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       previous.dispose();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !identical(replacement, _controller)) return;
-        unawaited(replacement.setRate(rate));
+        unawaited(_restorePlaybackRate(replacement));
       });
     }
     // 采样基线与 seek 溯源随媒体一起作废：上一集的位置对新载入的媒体无意义。
@@ -4269,9 +4754,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 搜索把「上一集的源」标成当前。
     _danmakuSourceUrl = null;
     _danmakuSeek = null;
+    _resolvedSubtitleCandidates.clear();
     _recoveryTicker?.cancel();
     _recoveryTicker = null;
     final generation = ++_mediaGeneration;
+    _subtitleTools.clear();
     _seekRecovery = seekRecovery == null
         ? null
         : SeekRecovery(
@@ -4377,16 +4864,20 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _contextMenuPopup?.close();
     _invalidatePreparedEpisodeFrame();
     _clearEpisodeSwitchFrame();
+    _episodePreloadSeekCooldownUntil = null;
+    _clearHlsRecovery();
     _resetEpisodePreloads();
     widget.state.cancelSkipPrefetch();
     _invalidateExternalWatch();
     _releaseProxySession?.call();
     _releaseProxySession = null;
     windowManager.removeListener(this);
+    WidgetsBinding.instance.removeObserver(this);
     // 路由 pop / 页面被替换时，窗口级全屏必须成对收尾；
     // 正常的返回路径已由 PopScope 处理，这里是最后兜底（幂等）。
     unawaited(_restoreWindowedModeIfOwned());
     widget.liveSession?.removeListener(_onPlaybackSessionChanged);
+    widget.liveSession?.cancelPendingTimeshift();
     _navigationPlayingDeadline?.cancel();
     widget.navigationSession?.removeListener(_onNavigationMatchesChanged);
     widget.queue?.removeListener(_onQueueChanged);
@@ -4407,6 +4898,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _persistProgress();
     _progressReady = false;
     _mediaGeneration++;
+    _danmakuSelectionGeneration++;
+    _subtitleTools.dispose();
+    _danmakuPositionNotifier.dispose();
+    _danmakuOffsetNotifier.dispose();
     // 直播弹幕会话是网络资源，必须显式关闭（§20 资源释放）。
     unawaited(_teardownLiveSession('dispose'));
     _sleepTicker?.cancel();
@@ -4487,7 +4982,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 不能只靠 dispose()：dispose 时路由已经出栈，用户会先看到一帧
   /// 「全屏的列表页」；而且 pop 之后页面没了，没有任何 UI 能提示失败。
   Future<void> _onPopInvokedWithResult(bool didPop, Object? result) async {
-    if (didPop || _popAfterRestore) return;
+    if (didPop) {
+      widget.liveSession?.cancelPendingTimeshift();
+      _subtitleTools.clear();
+      // pop 动画期间页面仍 mounted；未完成的刷新不能趁退场重新打开媒体。
+      if (_refreshOwner != null) {
+        _refreshOwner = null;
+        _mediaGeneration++;
+      }
+      return;
+    }
+    if (_popAfterRestore) return;
     _popAfterRestore = true;
     await restoreWindowedMode();
     _enteredFullscreen = false;
@@ -4543,7 +5048,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     return displayFlag == _request.flag ? _request.playbackFlag : displayFlag;
   }
 
-  void _clearQueueMediaView() {
+  void _clearMediaView() {
     _episodesCache = const [];
     _danmakuItems = const [];
     _danmakuSourceUrl = null;
@@ -4567,13 +5072,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     );
   }
 
-  void _queueFailure(Object error) {
+  void _reportPlaybackFailure(Object error) {
     final failure = error is AppError
         ? error
         : AppError(AppErrorKind.unknown, '$error', cause: error);
     setState(() => _loadError = failure.userMessage);
     _controller.clearCompleted();
-    widget.state.log.error('目录队列播放失败 ${failure.logLine}', scope: 'player');
+    final action = _hasQueue ? '目录队列播放失败' : '刷新播放失败';
+    widget.state.log.error('$action ${failure.logLine}', scope: 'player');
   }
 
   Future<void> _openQueueItem(String key) async {
@@ -4605,13 +5111,13 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         _pendingQueueItemKey = null;
         _queueRestorePosition = request.startPosition;
         _queueRestorePlaying = true;
-        _clearQueueMediaView();
+        _clearMediaView();
       });
       await _teardownLiveSession('queue-file-change');
       if (!isCurrent()) return;
       await _load();
     } catch (error) {
-      if (isCurrent()) _queueFailure(error);
+      if (isCurrent()) _reportPlaybackFailure(error);
     }
   }
 
@@ -4683,11 +5189,78 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       if (next < 0 || next >= snapshot.items.length) return;
       await _openQueueItem(snapshot.items[next].key);
     } catch (error) {
-      if (isCurrent()) _queueFailure(error);
+      if (isCurrent()) _reportPlaybackFailure(error);
+    }
+  }
+
+  bool get _refreshUsesPlayableUrl =>
+      _request.isLocal ||
+      _request.directUrl ||
+      _request.isLive ||
+      _isLive ||
+      _isCatchup ||
+      _request.siteKey.trim().isEmpty ||
+      (_request.playLines.isEmpty &&
+          (_request.siteKey == 'cli' || _request.siteKey == pushSiteKey));
+
+  bool get _canRefreshPlayback =>
+      mounted &&
+      _refreshOwner == null &&
+      _externalPlayerRunning == null &&
+      !_launchingExternalPlayer &&
+      !_popAfterRestore &&
+      _navigationOpenCurrent &&
+      !_coreSwitching &&
+      _coreSwitchRetry == null &&
+      _coreSwitchRestore == null &&
+      _pendingQualitySelection == null &&
+      !_advanceInFlight &&
+      !_episodeVersionSelectionInFlight &&
+      !_reloadInFlight &&
+      !_controller.isLoading &&
+      !_controller.isRepositioning &&
+      !_controller.isSeeking &&
+      !_controller.subtitleBusy &&
+      _pendingQueueItemKey == null &&
+      _pendingQueueStep == null &&
+      (_progressReady || _loadError != null) &&
+      (_refreshUsesPlayableUrl ? _request.url : _request.episodeTarget)
+          .trim()
+          .isNotEmpty;
+
+  Future<void> _refreshPlayback() async {
+    if (!_canRefreshPlayback) return;
+    final owner = Object();
+    final previous = _refreshRestore;
+    final reload = _hasQueue ? _reloadQueueCurrent : _reloadCurrentPlayback;
+    setState(() => _refreshOwner = owner);
+    try {
+      await reload(
+        refreshOwner: owner,
+        position: previous?.position,
+        restorePlaying: previous?.playing,
+      );
+    } finally {
+      if (mounted && identical(_refreshOwner, owner)) {
+        setState(() => _refreshOwner = null);
+      }
     }
   }
 
   Future<void> _retryPlayback() async {
+    final core = _coreSwitchRetry;
+    if (core != null) {
+      await _switchPlayerCore(core);
+      return;
+    }
+    if (_coreSwitchRestore != null) {
+      await _load(coreSwitch: true);
+      return;
+    }
+    if (_refreshRestore != null) {
+      await _refreshPlayback();
+      return;
+    }
     if (!_hasQueue) {
       await _load();
       return;
@@ -4705,70 +5278,114 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     await _reloadQueueCurrent();
   }
 
-  Future<void> _reloadQueueCurrent({Duration? position}) async {
+  Future<void> _reloadQueueCurrent({
+    Duration? position,
+    bool? restorePlaying,
+    Object? refreshOwner,
+  }) => _reloadCurrentPlayback(
+    position: position ?? (_progressReady ? null : _queueRestorePosition),
+    restorePlaying:
+        restorePlaying ?? (_progressReady ? null : _queueRestorePlaying),
+    refreshOwner: refreshOwner,
+  );
+
+  Future<void> _reloadCurrentPlayback({
+    Duration? position,
+    bool? restorePlaying,
+    Object? refreshOwner,
+  }) async {
     final intent = _request;
-    final start =
-        position ??
-        (_progressReady
-            ? _controller.position
-            : _queueRestorePosition ?? intent.startPosition);
-    final playing = _progressReady
-        ? _controller.isPlaying
-        : _queueRestorePlaying ?? _controller.isPlaying;
-    final generation = _beginMediaTransition();
-    _pendingQueueItemKey = null;
-    _pendingQueueStep = null;
+    final live = _isLive || intent.isLive;
+    final start = live
+        ? null
+        : position ??
+              (_progressReady ? _controller.position : intent.startPosition);
+    final playing = restorePlaying ?? _controller.isPlaying;
+    var generation = _beginMediaTransition(refreshOwner: refreshOwner);
+    if (refreshOwner != null) {
+      // 临时静音不是用户暂停：失败重试和中途换核都要恢复点击刷新时的意图。
+      _refreshRestore = (position: start, playing: playing);
+    }
     bool isCurrent() =>
-        mounted &&
-        generation == _mediaGeneration &&
-        identical(intent, _request);
+        mounted && generation == _mediaGeneration && _navigationOpenCurrent;
     try {
-      // 本地文件没有站点可重新解析：重试＝直接重开同一个路径。
-      if (intent.isLocal) {
-        await _load(restorePlaying: playing);
-        return;
-      }
-      final route = intent.lineRoutes[intent.flag];
-      final decision = await _resolvePlayback(
-        episodeTarget: intent.episodeTarget,
-        flag: intent.playbackFlag,
-        vodId: route?.vodId ?? intent.vodId,
-        route: route,
-        qualityIndex: intent.qualityIndex,
-        isCurrent: isCurrent,
-      );
-      if (!isCurrent()) return;
-      if (decision?.url == null) {
-        throw AppError(AppErrorKind.playbackUrlMissing, '本文件没有可用播放地址');
-      }
-      // 新结果没有可切换解析源时丢掉上一次的手动指定：留着它会被带到
-      // 下一个需要解析的集，变成用户没选过的解析器。
-      if (decision!.parseSources.isEmpty) _parseSourceOverride = null;
-      setState(() {
-        _request = intent.copyWith(
-          tmdb: intent.tmdb,
+      var current = intent;
+      final usePlayableUrl = _refreshUsesPlayableUrl;
+      if (!usePlayableUrl) {
+        if (refreshOwner != null && _controller.isPlaying) {
+          _refreshPauseOwner = refreshOwner;
+          try {
+            await _controller.pause();
+          } finally {
+            if (identical(_refreshPauseOwner, refreshOwner)) {
+              _refreshPauseOwner = null;
+            }
+          }
+          if (!isCurrent()) return;
+        }
+        final route = intent.lineRoutes[intent.flag];
+        final retained = widget.state.retainedCurrentEpisodePreloadIdentity;
+        if (retained != null && intent.url == widget.state.lastDecision?.url) {
+          retainCurrentEpisodeForIdentity(
+            retained.copyWith(targetOffsetMs: start?.inMilliseconds ?? 0),
+          );
+        }
+        final decision = await _resolvePlayback(
+          episodeTarget: intent.episodeTarget,
+          flag: intent.playbackFlag,
+          vodId: route?.vodId ?? intent.vodId,
+          route: route,
+          qualityIndex: intent.qualityIndex,
+          preferredParseName: intent.parseSources.contains(intent.parseSource)
+              ? intent.parseSource
+              : null,
+          isCurrent: isCurrent,
+        );
+        if (!isCurrent()) return;
+        if (decision == null || (decision.url ?? '').trim().isEmpty) {
+          throw AppError(AppErrorKind.playbackUrlMissing, '当前媒体没有可用播放地址');
+        }
+        _releaseProxySession = widget.state.captureProxySessionRelease(
+          decision.url!,
+        );
+        if (decision.parseSources.isEmpty) _parseSourceOverride = null;
+        // 同集等待期间可能补齐过历史线路；合并决策，不还原过时的请求快照。
+        current = _request.copyWith(
+          tmdb: _request.tmdb,
           url: decision.url!,
           headers: decision.headers?.asRequestHeaders ?? const {},
           subtitleHeaders: decision.assetHeaders?.asRequestHeaders ?? const {},
           qualities: decision.qualities,
           qualityIndex: decision.qualityIndex,
-          // 解析选项随本次决策**无条件**覆盖（含空值）：直链结果必须清掉
-          // 上一次解析留下的入口，否则控制区会挂着点了不生效的解析条。
           parseSources: decision.parseSources,
           parseSource: decision.parseSource,
           subtitles: decision.subs,
           danmaku: decision.danmaku,
+        );
+      }
+      setState(() {
+        _request = current.copyWith(
+          tmdb: current.tmdb,
           startPosition: start,
           clearStartPosition: start == null,
           clearResumeSeed: true,
         );
-        _clearQueueMediaView();
+        if (_hasQueue || !usePlayableUrl) _clearMediaView();
       });
-      await _teardownLiveSession('queue-retry');
-      if (!mounted || generation != _mediaGeneration) return;
-      await _load(restorePlaying: playing);
+      await _teardownLiveSession('reload-current');
+      if (!isCurrent()) return;
+      final opening = _load(
+        restorePlaying: playing,
+        refreshOwner: refreshOwner,
+      );
+      generation = _mediaGeneration;
+      await opening;
     } catch (error) {
-      if (isCurrent()) _queueFailure(error);
+      if (isCurrent()) _reportPlaybackFailure(error);
+    } finally {
+      if (isCurrent() && refreshOwner != null && _loadError == null) {
+        _refreshRestore = null;
+      }
     }
   }
 
@@ -4777,7 +5394,6 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     String? overrideFlag,
     Duration? startPosition,
     bool restorePlaying = true,
-    double? rate,
   }) async {
     if (_isLive) {
       widget.liveSession!.selectLine(index);
@@ -4802,7 +5418,6 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         episodeIndex: index,
         startPosition: startPosition,
         restorePlaying: restorePlaying,
-        rate: rate,
       );
       return;
     }
@@ -4870,6 +5485,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     required String vodId,
     SwapLineRoute? route,
     int? qualityIndex,
+    String? preferredParseName,
     bool Function()? isCurrent,
   }) async {
     final labels = _request.adBlockLabelsFor(
@@ -4882,11 +5498,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       vodId: vodId,
       route: route,
       qualityIndex: qualityIndex,
+      preferredParseName: preferredParseName,
       isCurrent: isCurrent,
     );
     // 解析过程中每次撤销会话都会清空归属，所以只能**成功之后**登记：
     // 随后的清单请求由代理读取它记账，换集时不会继承上一集的标签。
-    if (decision != null) widget.state.noteAdBlockPlayback(labels);
+    if (decision != null && (isCurrent == null || isCurrent())) {
+      widget.state.noteAdBlockPlayback(labels);
+    }
     return decision;
   }
 
@@ -4897,6 +5516,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     required String vodId,
     SwapLineRoute? route,
     int? qualityIndex,
+    String? preferredParseName,
     bool Function()? isCurrent,
   }) {
     // 本地文件没有站点可问：解析＝把磁盘路径当播放入口发给站源，只会拿到业务
@@ -4913,19 +5533,27 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         episodeTarget: episodeTarget,
         flag: flag,
         vodId: vodId,
-        preferredParseName: _parseSourceOverride,
+        preferredParseName: preferredParseName ?? _parseSourceOverride,
       );
+    }
+    final siteKey = route?.siteKey ?? _request.siteKey;
+    final site = route == null
+        ? state.siteInActiveSource(siteKey)
+        : state.siteByKey(siteKey);
+    if (site == null &&
+        state.selectedSite != null &&
+        state.selectedSite!.key != siteKey) {
+      // resolvePlayback 的空覆盖会退到全局选中站，不能拿别站去解析这条线路。
+      return Future<PlaybackDecision?>.value();
     }
     return state.resolvePlayback(
       episodeTarget: episodeTarget,
       flag: flag,
       vodId: vodId,
-      siteOverride: route == null
-          ? state.siteInActiveSource(_request.siteKey)
-          : state.siteByKey(route.siteKey),
+      siteOverride: site,
       qualityIndex: qualityIndex,
       isCurrent: isCurrent,
-      preferredParseName: _parseSourceOverride,
+      preferredParseName: preferredParseName ?? _parseSourceOverride,
     );
   }
 
@@ -4937,6 +5565,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 进程退出（detached 拉起，本来也拿不到）；**自动外挂**则会监视退出
   /// 以便播完接下一集，监视状态记在下面几个字段里，与这里分开。
   String? _externalPlayerRunning;
+  bool _launchingExternalPlayer = false;
 
   /// 自动外挂的退出监视代次：每次装上新监视、每次作废都 +1。
   ///
@@ -5311,25 +5940,33 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 入口只放在播放器页：外部播放器要的是**已经解析好的媒体地址**，而地址、
   /// Header 注入与代理会话都只在这一层存在（详情页手里只有站点入口目标）。
   Future<void> _openInExternalPlayer() async {
-    final previous = widget.state.externalPlayerPath;
-    final missing = previous != null && !File(previous).existsSync();
-    final executable = await _pickExternalPlayer(pathMissing: missing);
-    if (!mounted || executable == null) return;
+    if (_refreshOwner != null || _launchingExternalPlayer) return;
+    final generation = _mediaGeneration;
+    bool isCurrent() => mounted && generation == _mediaGeneration;
+    setState(() => _launchingExternalPlayer = true);
+    try {
+      final previous = widget.state.externalPlayerPath;
+      final missing = previous != null && !File(previous).existsSync();
+      final executable = await _pickExternalPlayer(pathMissing: missing);
+      if (!isCurrent() || executable == null) return;
 
-    final result = await ExternalPlayers.launch(
-      executable: executable,
-      url: _request.url,
-      starter: widget.externalPlayerStarter,
-    );
-    if (!mounted) return;
-    if (!result.ok) {
-      _showPlayerMessage(result.error ?? '外部播放器启动失败', kind: ToastKind.error);
-      return;
+      final result = await ExternalPlayers.launch(
+        executable: executable,
+        url: _request.url,
+        starter: widget.externalPlayerStarter,
+      );
+      if (!isCurrent()) return;
+      if (!result.ok) {
+        _showPlayerMessage(result.error ?? '外部播放器启动失败', kind: ToastKind.error);
+        return;
+      }
+      // 外调成功后暂停内置：否则两个播放器同时出声。
+      unawaited(_controller.pause());
+      setState(() => _externalPlayerRunning = executable);
+      _showPlayerMessage('已用外部播放器打开', kind: ToastKind.success);
+    } finally {
+      if (mounted) setState(() => _launchingExternalPlayer = false);
     }
-    // 外调成功后暂停内置：否则两个播放器同时出声。
-    unawaited(_controller.pause());
-    setState(() => _externalPlayerRunning = executable);
-    _showPlayerMessage('已用外部播放器打开', kind: ToastKind.success);
   }
 
   /// 上次路径只预选，只有确认使用后才记录并外调。
@@ -5409,7 +6046,6 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     required int episodeIndex,
     Duration? startPosition,
     bool restorePlaying = true,
-    double? rate,
     bool allowEpisodePreload = true,
   }) async {
     // 任何一次显式换集都先作废外挂退出监视：旧进程稍后退出时，
@@ -5452,6 +6088,17 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
             _episodePreloadHints == _currentEpisodePreloadHints
         ? _episodePreloadLeases[key]
         : null;
+    if (prepared != null) {
+      final identity = state.episodePreloadIdentityFor(
+        prepared,
+        episodeTarget: episode.url,
+        flag: _playbackFlagFor(flag),
+        vodId: _request.vodId,
+      );
+      if (identity != null) {
+        retainEpisodePreloadForIdentity(preload: prepared, identity: identity);
+      }
+    }
     final followupKey = prepared == null ? null : _nextPreloadKey(episodeIndex);
     final followup = _episodePreloadLeases[followupKey];
     final handoff = prepared == null
@@ -5610,11 +6257,11 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       if (!mounted || generation != _mediaGeneration) return;
       await _load(
         restorePlaying: restorePlaying,
-        restoreRate: rate,
         preloadedStart: handoff == null
             ? null
             : Duration(milliseconds: handoff.startMs),
         preloadedDurationMs: handoff?.durationMs,
+        preloadedOpening: handoff?.opening,
         keepEpisodePreload: keep,
         keepEpisodeSwitchFrame: _episodeSwitchFrame != null,
         retryWithoutPreload: handoff == null
@@ -5625,7 +6272,6 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                 episodeIndex: episodeIndex,
                 startPosition: startPosition,
                 restorePlaying: restorePlaying,
-                rate: rate,
                 allowEpisodePreload: false,
               ),
       );
@@ -5915,7 +6561,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   Widget build(BuildContext context) {
     final audioInputGeneration = _mediaGeneration;
     final shortcuts = buildPlayerShortcuts(
-      togglePlay: _controller.playOrPause,
+      togglePlay: _togglePlayerPlayback,
       seekBackward: () => _controller.seekBy(const Duration(seconds: -10)),
       seekForward: () => _controller.seekBy(const Duration(seconds: 10)),
       previousKeyframe: _navigationAvailable
@@ -6103,7 +6749,8 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                               child: DanmakuEngineView(
                                 items: _danmakuItems,
                                 position: _controller.position,
-                                style: _danmakuStyle,
+                                style: _effectiveDanmakuStyle,
+                                fontFamily: _danmakuFontFamily,
                                 playing: _controller.isPlaying,
                                 rate: _controller.rate,
                                 held: _pictureStalled,
@@ -6111,6 +6758,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                                 seeking: _controller.isSeeking,
                                 liveItems: _liveItems,
                               ),
+                            ),
+                            Positioned(
+                              left: 32,
+                              right: 32,
+                              top: 86,
+                              child: _subtitleTools.caption(),
                             ),
                             if (_audioAi != null)
                               Positioned(
@@ -6344,7 +6997,14 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                           duration: AppMotion.fast,
                           curve: AppMotion.ease,
                           child: PlayerControlOverlay(
-                            topBar: _buildPlayerAppBar(),
+                            topBar: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _buildPlayerAppBar(),
+                                _buildMediaSpecBadges(),
+                              ],
+                            ),
                             progressRow: Builder(
                               builder: (context) => _buildProgressRow(
                                 tabular(
@@ -6436,7 +7096,13 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         ),
       ),
     );
-    return Listener(onPointerDown: _onPlayerPointerDown, child: page);
+    return Listener(
+      onPointerDown: _onPlayerPointerDown,
+      onPointerHover: _onPlayerPointerHover,
+      onPointerUp: (event) => _pressedPointers.remove(event.pointer),
+      onPointerCancel: (event) => _pressedPointers.remove(event.pointer),
+      child: page,
+    );
   }
 
   String _formatDuration(Duration value) {
@@ -6820,6 +7486,27 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     ),
   );
 
+  Widget _buildMediaSpecBadges() {
+    if (!_progressReady) return const SizedBox.shrink();
+    final line = _lineOf(_request.flag);
+    final source = parseSourceMediaSpecs([
+      _request.episodeName,
+      mediaSpecFilename(_request.url),
+      line?.displayName,
+      line?.sourceFlag,
+      if (!_request.lineRoutes.containsKey(_request.flag)) ...[
+        _request.vodName,
+        _request.title,
+      ],
+    ]);
+    final measured = _controller.currentMediaSpecs;
+    if (source.isEmpty && measured.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: MediaSpecBadges(source: source, measured: measured),
+    );
+  }
+
   PreferredSizeWidget _buildPlayerAppBar() {
     return AppBar(
       backgroundColor: Colors.transparent,
@@ -6832,6 +7519,31 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
         overflow: TextOverflow.ellipsis,
       ),
       actions: [
+        PopupMenuButton<PlayerCore>(
+          key: const ValueKey('player-core-menu'),
+          tooltip: '播放核心（立即切换并记住默认）',
+          enabled: !_coreSwitching,
+          initialValue: _playerCore,
+          onSelected: (core) => unawaited(_switchPlayerCore(core)),
+          itemBuilder: (_) => [
+            for (final core in PlayerCore.values)
+              PopupMenuItem(
+                key: ValueKey('player-core-${core.name}'),
+                value: core,
+                child: Row(
+                  children: [
+                    Icon(core == _playerCore ? Icons.check : null, size: 18),
+                    const SizedBox(width: AppSpace.sm),
+                    Text(core.label),
+                  ],
+                ),
+              ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
+            child: Center(child: Text(_playerCore.label)),
+          ),
+        ),
         if (widget.navigationSession != null)
           IconButton(
             key: const ValueKey('player-navigation-sources'),
@@ -6957,6 +7669,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 轨道上。行高仍由滑杆决定，没有新增一层——进度行的 32 是浮层几何断言
   /// 的一部分（`phase8_overlay_layout_test.dart`）。
   Widget _buildProgressRow(TextStyle timeStyle) {
+    if (widget.liveSession?.hasTimeshift ?? false) {
+      return _buildLiveTimeshiftRow(timeStyle);
+    }
     final duration = _controller.duration;
     return Row(
       children: [
@@ -7093,13 +7808,18 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
           ),
           'play' => IconButton(
             tooltip: _controller.isPlaying ? '暂停（空格）' : '播放（空格）',
-            onPressed: _controller.playOrPause,
+            onPressed: _togglePlayerPlayback,
             icon: Icon(_controller.isPlaying ? Icons.pause : Icons.play_arrow),
           ),
           'next' => IconButton(
             tooltip: _isLive ? '下一台（PgDn）' : '下一集（]）',
             onPressed: _isCatchup ? null : _playNext,
             icon: const Icon(Icons.skip_next),
+          ),
+          'refresh' => IconButton(
+            tooltip: '刷新播放',
+            onPressed: _canRefreshPlayback ? _refreshPlayback : null,
+            icon: const Icon(Icons.refresh),
           ),
           'mute' => IconButton(
             tooltip: _controller.muted || _controller.volume == 0
@@ -7138,7 +7858,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                     )
                     .toList(),
                 onChanged: (rate) {
-                  if (rate != null) _controller.setRate(rate);
+                  if (rate != null) {
+                    unawaited(_observeRateChange(_controller.setRate(rate)));
+                  }
                 },
               ),
             ],
@@ -7275,6 +7997,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     if (index < 0 || index >= _request.qualities.length) return;
     if (index == _request.qualityIndex) return;
     final selection = ++_qualitySelectionRevision;
+    setState(() => _pendingQualitySelection = selection);
     final intent = _request;
     final generation = _mediaGeneration;
     int? restoreGeneration;
@@ -7337,6 +8060,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       if (!current) return;
       _showPlayerMessage('画质切换失败：$error', kind: ToastKind.error);
       widget.state.log.error('画质切换失败 $error', scope: 'player');
+    } finally {
+      if (mounted && _pendingQualitySelection == selection) {
+        setState(() => _pendingQualitySelection = null);
+      }
     }
   }
 
@@ -7384,6 +8111,9 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
                   ? _request.vodName
                   : _request.title,
               playLines: _request.playLines,
+              lineRoutes: _request.displayLineRoutes.isNotEmpty
+                  ? _request.displayLineRoutes
+                  : _request.lineRoutes,
               lineFlag: _request.flag,
               // **每条线路**的卡片都给它：线路 chip 只换预览，面板要能就地取到预览
               // 线路自己那份卡片（只给当前线路会串图：两条线路集数相等时连错位都
@@ -7488,11 +8218,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     final origin = _controller.enginePositionSeen
         ? _controller.enginePosition
         : _controller.position;
-    final rate = _controller.rate;
     final playing = _controller.isPlaying;
     widget.state.log.info(
       '自动换线 续同集 flag=$flag target=${match.index} basis=${match.basis} '
-      'position=${origin.inMilliseconds}ms rate=$rate',
+      'position=${origin.inMilliseconds}ms rate=${_controller.preferredRate}',
       scope: 'player',
     );
     await _playEpisode(
@@ -7500,7 +8229,6 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       overrideFlag: flag,
       startPosition: origin,
       restorePlaying: playing,
-      rate: rate,
     );
     return true;
   }
@@ -7585,6 +8313,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
 
   void _syncOsdTimer() {
     if (_osdNeedsTicker) {
+      _syncNetworkSampling();
       if (_osdTimer == null) {
         // 起播/卡顿的第一秒不该先空一拍：提示一出现就采一次。
         _sampleNetworkRate();
@@ -7597,7 +8326,30 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     } else {
       _osdTimer?.cancel();
       _osdTimer = null;
+      _stopNetworkSampling();
     }
+  }
+
+  void _stopNetworkSampling() {
+    if (!_networkSampling) return;
+    _networkSampling = false;
+    _controller.resetNetworkRate();
+  }
+
+  bool _syncNetworkSampling() {
+    final wanted =
+        !_request.isLocal &&
+        shouldSampleNetworkRate(
+          trafficEnabled: widget.state.osdFlags[OsdFlag.traffic] ?? false,
+          isLoading: _controller.isLoading,
+          isBuffering: _controller.isBuffering,
+        );
+    if (!wanted) {
+      _stopNetworkSampling();
+    } else {
+      _networkSampling = true;
+    }
+    return wanted;
   }
 
   /// 网速采样，挂在屏显刷新循环上（不另起 Timer，见
@@ -7605,19 +8357,12 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   ///
   /// 屏显网速开启或加载/缓冲提示可见时采样，共用同一个读数。
   void _sampleNetworkRate() {
-    // 本地文件不走网络：没有代理流量，采样只会让屏显挂一个恒为 0 的读数。
-    if (_request.isLocal) return;
-    final wanted = shouldSampleNetworkRate(
-      trafficEnabled: widget.state.osdFlags[OsdFlag.traffic] ?? false,
-      isLoading: _controller.isLoading,
-      isBuffering: _controller.isBuffering,
-    );
-    if (!wanted) return;
+    if (!_syncNetworkSampling()) return;
+    final url = _controller.currentUrl;
+    if (url == null || url.isEmpty) return;
     unawaited(
       _controller.sampleNetworkRate(
-        proxyTraffic: widget.state.proxyTrafficFor(
-          _controller.currentUrl ?? '',
-        ),
+        proxyTraffic: widget.state.proxyTrafficFor(url),
       ),
     );
   }
@@ -7640,9 +8385,21 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   }
 
   void _onPlayerPointerDown(PointerDownEvent event) {
+    _pressedPointers[event.pointer] = event;
+    _gestureSpeedEligible = _windowFocused && _appActive;
     final wasKeepingControls = _keepControlsForKeyboard;
     _keyboardTraversingControls = false;
     if (wasKeepingControls) _touchControls();
+  }
+
+  void _onPlayerPointerHover(PointerHoverEvent event) {
+    if (event.kind != PointerDeviceKind.mouse || event.buttons != 0) return;
+    // 原生菜单回焦可能丢失 up。无按键悬停意味着这只鼠标的旧按压已经结束。
+    for (final down in _pressedPointers.values) {
+      if (down.kind == event.kind && down.device == event.device) {
+        GestureBinding.instance.cancelPointer(down.pointer);
+      }
+    }
   }
 
   void _touchFullscreenCursor() {
@@ -7666,14 +8423,16 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     // 菜单打开期间不排隐藏计时器（`design/04` §5.4）。
     if (_contextMenuAnchor != null ||
         _hasLivePanels ||
-        _keepControlsForKeyboard) {
+        _keepControlsForKeyboard ||
+        _accessibleNavigation) {
       return;
     }
     _controlHideTimer = Timer(_idleHideDelay, () {
       if (!mounted) return;
       if (_contextMenuAnchor != null ||
           _hasLivePanels ||
-          _keepControlsForKeyboard) {
+          _keepControlsForKeyboard ||
+          _accessibleNavigation) {
         return;
       }
       setState(() => _controlsVisible = false);
@@ -7741,6 +8500,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
     _gesturePlayingSubscription = _controller.player.stream.playing.listen((
       playing,
     ) {
+      _timeshiftEofIntent?.playing = playing;
       _clearGesturePlaybackIntent();
       if (_skippedProgress == null && !_sleepStoppedAtCompletion) return;
       if (!playing) {
@@ -7758,6 +8518,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 失败只记日志：流未就绪/已断开时点一下画面不该让整页抛异常
   /// （`play()` 在没有原生实现的环境里会抛 `MissingPluginException`）。
   Future<void> _applyPlayerGesturePlayback(bool playing) async {
+    _timeshiftEofIntent?.playing = playing;
     _gesturePlaybackIntent = playing;
     _gesturePlaybackTimer?.cancel();
     _gesturePlaybackTimer = Timer(
@@ -7942,6 +8703,10 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// mpv 属性注入失败（非 NativePlayer 平台）不在这里报警——那会变成
   /// 每点一次一个提示；失败路径与启动时一致，由 `_applyPlaybackEnhancements`
   /// 的日志承接。
+  void _refreshPlaybackParameters() {
+    if (mounted) setState(() {});
+  }
+
   void _livePatchOptions(PlayerOptions next) {
     final normalized = next.normalized();
     _options = normalized;
@@ -7961,15 +8726,20 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   }
 
   void _toggleAudioNormalization() {
-    final current = widget.state.playerOptions;
+    final current = _options;
     final enabled = !current.audioNormalization;
-    _options = current.copyWith(audioNormalization: enabled);
+    final next = current.copyWith(audioNormalization: enabled);
+    _options = next;
     unawaited(
-      widget.state.setPlayerOptions(_options).then((saved) {
-        if (!mounted || saved) return;
-        widget.state.log.warning('音量归一偏好保存失败', scope: 'player');
-        _showPlayerMessage('音量归一偏好保存失败', kind: ToastKind.error);
-      }),
+      widget.state
+          .setPlayerOptions(
+            widget.state.playerOptions.copyWith(audioNormalization: enabled),
+          )
+          .then((saved) {
+            if (!mounted || saved) return;
+            widget.state.log.warning('音量归一偏好保存失败', scope: 'player');
+            _showPlayerMessage('音量归一偏好保存失败', kind: ToastKind.error);
+          }),
     );
     setState(() {});
     // 只写 `af`，且与整表写入共用一条队列：不会被更早发起、更晚落地的
@@ -7978,7 +8748,7 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
       if (!mounted) return;
       final applied = await _enqueueWrite(
         () => _controller.applyMpvProperties({
-          'af': enabled ? audioNormalizationAf : '',
+          'af': next.voiceEnhancement.audioFilter(normalize: enabled),
         }),
       );
       if (!mounted) return;
@@ -8045,32 +8815,53 @@ class _PlayerPageState extends State<PlayerPage> with WindowListener {
   /// 倍速是播放参数的一部分（PlayerOptions.longPressSpeed），设置页与右键菜单
   /// 改的是同一份值。
   void _beginGestureSpeed() {
-    if (_gestureRateBeforeLongPress != null) return;
-    _gestureRateBeforeLongPress = _controller.rate;
-    // 直接读 AppState 而不是 [_options] 快照：在播放器里打开「完整设置页」
-    // 改完返回后，快照可能还是旧值，而长按必须用刚改的那一档。
+    if (_gestureSpeedActive || !_gestureSpeedEligible) return;
+    _gestureSpeedActive = true;
     final speed = widget.state.playerOptions.longPressSpeed;
     _lastGestureSpeed = speed;
-    unawaited(_setGestureRate(speed));
+    unawaited(_observeRateChange(_controller.beginTemporaryRate(speed)));
     _touchControls();
   }
 
-  /// 长按期间/松开后修改播放速率；失败只记日志。
-  ///
-  /// 手势不该让整页抛异常：流未就绪或平台拒绝改速时（无原生引擎的测试环境
-  /// 同样会走到这里）静默降级，画面上的长按仍然成立。
-  Future<void> _setGestureRate(double rate) async {
+  Future<void> _observeRateChange(Future<void> change) async {
     try {
-      await _controller.setRate(rate);
+      await change;
     } catch (error) {
-      widget.state.log.warning('长按倍速切换失败：$error', scope: 'player');
+      widget.state.log.warning('播放倍速应用失败：$error', scope: 'player');
     }
   }
 
+  Future<void> _restorePlaybackRate(PlayerController controller) =>
+      _observeRateChange(controller.restoreRate());
+
   void _endGestureSpeed() {
-    final previous = _gestureRateBeforeLongPress;
-    _gestureRateBeforeLongPress = null;
-    if (previous != null) unawaited(_setGestureRate(previous));
+    if (!_gestureSpeedActive) return;
+    _gestureSpeedActive = false;
+    unawaited(_observeRateChange(_controller.endTemporaryRate()));
+  }
+
+  @override
+  void onWindowBlur() {
+    _windowFocused = false;
+    _cancelGestureSpeed();
+  }
+
+  @override
+  void onWindowFocus() => _windowFocused = true;
+
+  void _cancelGestureSpeed() {
+    _gestureSpeedEligible = false;
+    for (final pointer in _pressedPointers.keys) {
+      GestureBinding.instance.cancelPointer(pointer);
+    }
+    _pressedPointers.clear();
+    _endGestureSpeed();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
+    if (!_appActive) _cancelGestureSpeed();
   }
 
   // `_showSubtitleStyleSettings` 已搬到 `player_subtitle_menu.dart`（`part` 里的 `_PlayerPageState` 扩展）。
@@ -8502,6 +9293,10 @@ class _PlayerErrorOverlay extends StatelessWidget {
 @visibleForTesting
 bool debugOsdTickerRunning(State<PlayerPage> state) =>
     (state as _PlayerPageState)._osdTimer?.isActive ?? false;
+
+@visibleForTesting
+PlayerController debugPlayerController(State<PlayerPage> state) =>
+    (state as _PlayerPageState)._controller;
 
 /// 仅供测试：读取当前控制器的格式观测委托，不触发播放。
 @visibleForTesting

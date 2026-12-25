@@ -16,7 +16,6 @@ import 'package:flutter/material.dart';
 
 import '../core/app_error.dart';
 import '../core/playback_request.dart';
-import '../core/protocol.dart';
 import '../core/push_parser.dart';
 import '../services/detail_entry_trace.dart';
 import '../services/storage.dart';
@@ -34,6 +33,10 @@ Future<void> openHistoryDetail(
   PlaybackHistory item,
 ) async {
   if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) return;
+  if (state.isHistoryReadOnly(item)) {
+    showToast('云端历史尚未匹配到本地播放源；导入对应源后才能查看详情或续播。');
+    return;
+  }
   final entryTrace = DetailEntryTrace.start(state.log);
   try {
     if (state.isHistoryFromOtherSource(item)) {
@@ -96,6 +99,13 @@ Future<void> openHistoryDetail(
     try {
       if (site != null) await state.selectSite(site);
       if (!context.mounted || !feedback.isCurrent) return;
+      final vod = await state.historyDetailVod(
+        item,
+        site: site,
+        isCurrent: () => context.mounted && feedback.isCurrent,
+      );
+      if (!context.mounted || !feedback.isCurrent) return;
+      final keepResume = site == null || vod.vodId == item.vodId;
       feedback.dismiss();
       entryTrace.routePushed();
       await Navigator.of(context).push(
@@ -103,21 +113,13 @@ Future<void> openHistoryDetail(
           builder: (_) => DetailPage(
             state: state,
             entryTrace: entryTrace,
-            vod: Vod(
-              vodId: site == null ? '' : item.vodId,
-              vodName: item.vodName,
-              vodPic: item.vodPic,
-              extra: site == null && item.hasTmdbIdentity
-                  ? {'tmdb_id': item.tmdbId, 'media_type': item.mediaType}
-                  : const {},
-            ),
-            // **必须传用户点的那一条**的线路与集入口：同一部剧有多条历史时，
-            // 点旧记录却续新记录是错的（`docs/phase6/design/02` §7.1）。
-            historyFlag: item.flag,
-            historyEpisodeId: item.episodeId,
+            vod: vod,
+            // 原资源继续带所点那一集；若已证实旧分享属于别的作品，不迁移其集与进度。
+            historyFlag: keepResume ? item.flag : '',
+            historyEpisodeId: keepResume ? item.episodeId : '',
             // 进度也要传：`_play` 里那条「查本机历史」的路子依赖当前站点，
             // 站点被换过（同 url 不同 key、或配置重导入）就落空 → 从头播。
-            resumeSeed: resumeSeedOf(item),
+            resumeSeed: keepResume ? resumeSeedOf(item) : null,
           ),
         ),
       );

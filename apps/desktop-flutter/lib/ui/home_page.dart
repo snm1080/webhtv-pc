@@ -19,6 +19,8 @@ import 'package:flutter/material.dart';
 import '../core/detail_recommendation.dart';
 import '../core/protocol.dart' show HeaderRule;
 import '../core/home_feed.dart';
+import '../core/home_recommendation_signal.dart';
+import '../core/recommendation_target.dart';
 import '../core/tmdb_home_recommendation.dart';
 import '../core/home_hot.dart';
 import '../core/tmdb_identity.dart';
@@ -28,7 +30,6 @@ import '../services/search_suggest_service.dart' show HotRankCategory;
 import '../state/app_state.dart';
 import '../state/detail_recommendation_state.dart';
 import 'glass_dialog.dart';
-import 'glass_widgets.dart';
 import 'async_action_feedback.dart';
 import 'following_actions.dart';
 import 'home_cards.dart';
@@ -96,8 +97,26 @@ class _HomePageState extends State<HomePage> {
   late final _session = widget.state.homeHeroSession;
 
   ImageStream? _heroBackdropStream;
+  String? _heroBackdropItemKey;
   ImageStreamListener? _heroBackdropListener;
   Widget? _shellHeroBackdrop;
+  final ValueNotifier<String?> _presentedHeroKey = ValueNotifier(null);
+  HomeItem? _wantedHeroFrame;
+  Stopwatch? _heroFrameClock;
+
+  void _onHeroFirstFrame(HomeItem item) {
+    if (!mounted ||
+        _wantedHeroFrame?.key != item.key ||
+        _wantedHeroFrame?.backdrop != item.backdrop) {
+      return;
+    }
+    if (_presentedHeroKey.value == item.key) return;
+    _state.log.info(
+      'event=frame_presented index=${_session.heroIndex.value} loadMs=${_heroFrameClock?.elapsedMilliseconds ?? 0}',
+      scope: 'home-carousel',
+    );
+    _presentedHeroKey.value = item.key;
+  }
 
   void _watchHeroBackdrop(
     BuildContext context,
@@ -112,7 +131,10 @@ class _HomePageState extends State<HomePage> {
             url,
             headers: imageHeadersOrNull(context, url),
           ).resolve(createLocalImageConfiguration(context));
-    if (stream?.key == _heroBackdropStream?.key) return;
+    if (stream?.key == _heroBackdropStream?.key &&
+        item?.key == _heroBackdropItemKey) {
+      return;
+    }
     _stopWatchingHeroBackdrop();
 
     void report(Widget? layer) {
@@ -143,15 +165,18 @@ class _HomePageState extends State<HomePage> {
       },
     );
     _heroBackdropStream = stream;
+    _heroBackdropItemKey = item?.key;
     _heroBackdropListener = listener;
     stream.addListener(listener);
-    if (!hasFrame) report(null);
+    // 已有解码背景时保留上一张直到下一张就绪，避免切张瞬间黑屏闪断与双次重建。
+    if (!hasFrame && _shellHeroBackdrop == null) report(null);
   }
 
   void _stopWatchingHeroBackdrop() {
     final listener = _heroBackdropListener;
     if (listener != null) _heroBackdropStream?.removeListener(listener);
     _heroBackdropStream = null;
+    _heroBackdropItemKey = null;
     _heroBackdropListener = null;
   }
 
@@ -174,10 +199,6 @@ class _HomePageState extends State<HomePage> {
     _session.attachImageLoader(widget.heroImageLoader);
     _session.attach();
     _session.addListener(_onSessionChanged);
-    // 放到首帧之后：第一帧必须是本地内容，不能被网络挡住（§5「不显示骨架」）。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _session.startBackgroundLoads();
-    });
   }
 
   void _onSessionChanged() {
@@ -193,6 +214,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _stopWatchingHeroBackdrop();
+    _presentedHeroKey.dispose();
     // 会话归 AppState 所有：退出页面只解除订阅，**不取消在途任务**——否则切到
     // 点播再回来又得从零等一遍，正是这次要修的那个等待。
     _session.removeListener(_onSessionChanged);
@@ -247,15 +269,22 @@ class _HomePageState extends State<HomePage> {
                 child: ValueListenableBuilder<int>(
                   valueListenable: _session.heroIndex,
                   builder: (context, index, _) {
+                    final item = heroItems.isEmpty
+                        ? null
+                        : heroItems[index % heroItems.length];
+                    if (_wantedHeroFrame?.key != item?.key ||
+                        _wantedHeroFrame?.backdrop != item?.backdrop) {
+                      _wantedHeroFrame = item;
+                      _heroFrameClock = Stopwatch()..start();
+                      _presentedHeroKey.value = null;
+                    }
                     final backdrop = HomeBackdrop(
                       items: heroItems,
                       index: index,
                       onImageError: _session.onHeroImageError,
+                      onFirstFrame: _onHeroFirstFrame,
                     );
                     if (widget.onHeroBackdropChanged == null) return backdrop;
-                    final item = heroItems.isEmpty
-                        ? null
-                        : heroItems[index % heroItems.length];
                     _watchHeroBackdrop(
                       context,
                       item,
@@ -294,12 +323,27 @@ class _HomePageState extends State<HomePage> {
                           height: heroHeight,
                           paintImage: false,
                           initialIndex: _session.heroIndex.value,
+                          presentedItemKey: _presentedHeroKey,
+                          onTiming: (message) =>
+                              _state.log.info(message, scope: 'home-carousel'),
                           onIndexChanged: (index) =>
                               _session.heroIndex.value = index,
-                          onPrimary: (item) =>
-                              _activate(context, item, primary: true),
-                          onSecondary: (item) =>
-                              _activate(context, item, primary: false),
+                          onPrimary: (item) => _activate(
+                            context,
+                            item,
+                            primary: true,
+                            origin:
+                                _session.heroOriginFor(item.key) ??
+                                HomeRecommendationOrigin.homeHero,
+                          ),
+                          onSecondary: (item) => _activate(
+                            context,
+                            item,
+                            primary: false,
+                            origin:
+                                _session.heroOriginFor(item.key) ??
+                                HomeRecommendationOrigin.homeHero,
+                          ),
                         ),
                 ),
                 for (final rail in allRails) ...[
@@ -409,6 +453,7 @@ class _HomePageState extends State<HomePage> {
                             item.kind == HomeItemKind.resume ||
                             item.kind == HomeItemKind.recommend ||
                             item.kind == HomeItemKind.hot,
+                        origin: _originForRailKind(rail.kind),
                       ),
                       onLongPress: switch (rail.kind) {
                         HomeRailKind.recommendTmdb ||
@@ -459,20 +504,35 @@ class _HomePageState extends State<HomePage> {
     key: const ValueKey('home-ai-recommendations'),
     state: _state,
     onOpenItem: (item) => unawaited(_openHomeAiRecommendation(item)),
-    onSearchTitle: (title) => unawaited(_searchRecommendation(title)),
+    onSearchTitle: (title) {
+      _state.recordHomeRecommendationDetailOpen(
+        origin: HomeRecommendationOrigin.recommendAi,
+        title: title,
+      );
+      unawaited(_searchRecommendation(title));
+    },
   );
 
   Future<void> _openHomeAiRecommendation(TmdbItem item) async {
-    if (item.identity == null) {
-      await _searchRecommendation(item.title);
-    } else {
-      await openRecommendationDetail(
-        context,
-        _state,
-        item,
-        site: _state.selectedSite,
-      );
-    }
+    _state.recordHomeRecommendationDetailOpen(
+      origin: HomeRecommendationOrigin.recommendAi,
+      title: item.title,
+      workKey: item.identity?.key,
+      tmdbId: item.tmdbId,
+      mediaType: item.mediaType.wireName,
+      genres: [for (final id in item.genreIds) ...normalizeTmdbGenreId(id)],
+      countries: [
+        if (item.originCountry.isNotEmpty) item.originCountry,
+        if (item.originCountry.isEmpty && item.originalLanguage.isNotEmpty)
+          countryFromLanguage(item.originalLanguage),
+      ].where((c) => c.isNotEmpty).toList(),
+    );
+    await openRecommendationDetail(
+      context,
+      _state,
+      item,
+      site: _state.selectedSite,
+    );
     if (mounted) _session.invalidateMetadata();
   }
 
@@ -506,11 +566,90 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  HomeRecommendationOrigin _originForRailKind(HomeRailKind kind) =>
+      switch (kind) {
+        HomeRailKind.resume => HomeRecommendationOrigin.resume,
+        HomeRailKind.following => HomeRecommendationOrigin.following,
+        HomeRailKind.recommendAi => HomeRecommendationOrigin.recommendAi,
+        HomeRailKind.recommendTmdb => HomeRecommendationOrigin.recommendTmdb,
+        HomeRailKind.recommendDouban =>
+          HomeRecommendationOrigin.recommendDouban,
+        HomeRailKind.trendingTmdbTv => HomeRecommendationOrigin.trendingTmdbTv,
+        HomeRailKind.trendingTmdb => HomeRecommendationOrigin.trendingTmdb,
+        HomeRailKind.hotTv => HomeRecommendationOrigin.hotTv,
+        HomeRailKind.hotMovie => HomeRecommendationOrigin.hotMovie,
+        HomeRailKind.hotVariety => HomeRecommendationOrigin.hotVariety,
+      };
+
+  void _recordItemInteraction(
+    HomeItem item, {
+    required HomeRecommendationOrigin origin,
+    required bool isPlay,
+  }) {
+    final tmdb = item.entry?.item;
+    final historyRow = item.history;
+    final tmdbId = tmdb?.tmdbId ?? historyRow?.tmdbId ?? 0;
+    final mediaType =
+        tmdb?.mediaType.wireName ??
+        (historyRow?.mediaType ?? (item.following != null ? 'tv' : ''));
+    final genres = <String>[
+      ...item.tags,
+      if (tmdb != null)
+        for (final id in tmdb.genreIds) ...normalizeTmdbGenreId(id),
+    ];
+    final countries = <String>[
+      if (tmdb != null && tmdb.originCountry.isNotEmpty) tmdb.originCountry,
+      if (tmdb != null &&
+          tmdb.originCountry.isEmpty &&
+          tmdb.originalLanguage.isNotEmpty)
+        countryFromLanguage(tmdb.originalLanguage),
+    ].where((c) => c.isNotEmpty).toList();
+    if (isPlay) {
+      _state.recordHomeRecommendationPlay(
+        origin: origin,
+        title: item.title,
+        workKey: item.key,
+        tmdbId: tmdbId,
+        mediaType: mediaType,
+        genres: genres,
+        countries: countries,
+      );
+    } else {
+      _state.recordHomeRecommendationDetailOpen(
+        origin: origin,
+        title: item.title,
+        workKey: item.key,
+        tmdbId: tmdbId,
+        mediaType: mediaType,
+        genres: genres,
+        countries: countries,
+      );
+    }
+  }
+
   Future<void> _activate(
     BuildContext context,
     HomeItem item, {
     required bool primary,
+    HomeRecommendationOrigin? origin,
   }) async {
+    final effectiveOrigin =
+        origin ??
+        _session.heroOriginFor(item.key) ??
+        switch (item.kind) {
+          HomeItemKind.resume => HomeRecommendationOrigin.resume,
+          HomeItemKind.following => HomeRecommendationOrigin.following,
+          HomeItemKind.recommend => HomeRecommendationOrigin.homeHero,
+          HomeItemKind.hot => HomeRecommendationOrigin.hotTv,
+        };
+    _recordItemInteraction(
+      item,
+      origin: effectiveOrigin,
+      isPlay:
+          primary &&
+          (item.kind == HomeItemKind.resume ||
+              item.kind == HomeItemKind.following),
+    );
     switch (item.kind) {
       case HomeItemKind.resume:
         final record = item.history;
@@ -577,18 +716,9 @@ class _HomePageState extends State<HomePage> {
   Future<void> _searchRecommendation(String title, [TmdbIdentity? identity]) {
     return Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
-        builder: (_) => Scaffold(
-          appBar: AppBar(
-            title: const Text('搜索站源'),
-            backgroundColor: Colors.transparent,
-            flexibleSpace: const IgnorePointer(
-              child: GlassPane(
-                borderRadius: BorderRadius.zero,
-                child: SizedBox.expand(),
-              ),
-            ),
-          ),
-          body: SearchPage(
+        builder: (_) => SearchRoutePage(
+          title: '搜索站源',
+          child: SearchPage(
             state: _state,
             initialKeyword: title,
             identityHint: identity,
@@ -612,7 +742,7 @@ class _HomePageState extends State<HomePage> {
     overview: item.overview,
     reason: item.reason,
     credit: item.entry?.item.credit,
-    openLabel: item.entry?.item.identity == null ? '去找片源' : '详情',
+    openLabel: item.entry?.detailItem.hasWorkIdentity == true ? '详情' : '去找片源',
   );
 
   Future<void> _showRecommendationInfo(HomeItem item) {
@@ -623,7 +753,7 @@ class _HomePageState extends State<HomePage> {
       watched: _session.watched,
       work: entry == null ? null : RecommendationWork.fromEntry(entry),
       onOpen: () => unawaited(
-        item.entry?.item.identity == null
+        entry?.detailItem.hasWorkIdentity != true
             ? _searchRecommendation(item.title)
             : _activate(context, item, primary: true),
       ),
@@ -671,18 +801,16 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openRecommendationDetail(BuildContext context, HomeItem item) {
     final entry = item.entry;
-    final identity = entry?.item.identity;
-    if (identity == null) {
-      // 没有 TMDB 身份时只展示已有资料，不伪造详情身份或跳到无关站点。
-      return _showRecommendationInfo(item);
-    }
-    // 去向与点播页的推荐卡是同一条规则：先按标题在当前站点搜一次，命中进该站点的
-    // 真实详情页，没命中才退成导航源形态的回退页（`recommendation_detail_route.dart`）。
+    if (entry == null) return _showRecommendationInfo(item);
+    final detailItem = entry.detailItem;
     return openRecommendationDetail(
       context,
       _state,
-      entry!.item,
+      detailItem,
       site: _state.selectedSite,
+      onTitleFallback: detailItem.hasWorkIdentity
+          ? null
+          : () => _showRecommendationInfo(item),
     );
   }
 
@@ -721,6 +849,9 @@ class _HomePageState extends State<HomePage> {
           ? exact.single
           : await _chooseHotDetail(item, exact.isEmpty ? candidates : exact);
       if (!mounted || !feedback.isCurrent || selected == null) return;
+      // 站源详情路由会启动自己的异步反馈。先释放 TMDB 热门查询的入口锁，
+      // 让下一阶段可以在同一个 Home 路由上接管反馈。
+      feedback.close();
       await openRecommendationDetail(
         context,
         _state,

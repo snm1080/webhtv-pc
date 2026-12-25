@@ -62,6 +62,10 @@ Future<void> openHistoryFromOtherSource(
 }) async {
   // 用户设定：点历史是进详情还是直接播。原来源与当前源**同一套语义**。
   if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) return;
+  if (state.isHistoryReadOnly(item)) {
+    _toast(context, '云端历史尚未匹配到本地播放源；导入对应源后才能查看详情或续播。');
+    return;
+  }
   final wantsPlay =
       wantsPlayOverride ??
       (state.historyClickAction == UiHistoryClickAction.play);
@@ -104,7 +108,12 @@ Future<void> openHistoryFromOtherSource(
       // 连当前配置都没有时没有可匹配的站点；「看详情」仍按导航详情打开，
       // 与当前站点缺失时的兜底一致（起播仍只能提示，不能伪造播放源）。
       if (!wantsPlay && (state.effectiveConfig?.sites.isEmpty ?? true)) {
-        await _openMissingSiteDetail(context, state, item, entryTrace: trace);
+        await _openOriginalHistoryDetail(
+          context,
+          state,
+          item,
+          entryTrace: trace,
+        );
         return;
       }
       trace?.finish('fallback');
@@ -152,19 +161,42 @@ Future<String?> _tryOriginalSource(
     if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) {
       return null;
     }
-    await _openDetailFromSource(
+    await _openOriginalHistoryDetail(
       context,
       state,
       item,
-      sourceContext,
-      site,
+      sourceContext: sourceContext,
+      site: site,
       entryTrace: entryTrace,
     );
     return null;
   }
 
   try {
-    final episodeTarget = restoreHistoryPlaybackTarget(item.episodeId);
+    var episodeTarget = restoreHistoryPlaybackTarget(item.episodeId);
+    ReboundBridgeResumeTarget? reboundBridge;
+    if (isBridgeResumeVodId(item.vodId)) {
+      try {
+        reboundBridge = await resolveCurrentBridgeResumeTarget(
+          state,
+          item,
+          sourceKey: sourceContext.sourceKey,
+          isCurrent: () => context.mounted && feedback?.isCurrent == true,
+        );
+      } catch (error) {
+        if (!context.mounted || feedback?.isCurrent != true) return null;
+        feedback!.dismiss();
+        final failure = error is AppError
+            ? error
+            : AppError(AppErrorKind.unknown, '$error', cause: error);
+        if (!failure.isCancellation) {
+          _toast(context, failure.userMessage, kind: ToastKind.error);
+        }
+        return null;
+      }
+      if (!context.mounted || !feedback!.isCurrent) return null;
+      episodeTarget = reboundBridge.episodeTarget;
+    }
     // 与解析并行：目录记录（`atvp_detail:`）的线路展开要 2~15s，起播后再补
     // 会让用户先看到一个没有选集按钮的播放器。超时/失败都只是 null，不挡起播。
     final prefetch = prefetchFolderPlayLines(
@@ -177,7 +209,7 @@ Future<String?> _tryOriginalSource(
       sourceKey: sourceContext.sourceKey,
       siteKey: item.siteKey,
       episodeTarget: episodeTarget,
-      flag: item.flag,
+      flag: reboundBridge?.playbackFlag ?? item.flag,
       vodId: item.vodId,
     );
     if (decision == null || decision.url == null) {
@@ -204,14 +236,19 @@ Future<String?> _tryOriginalSource(
             siteKey: item.siteKey,
             vodId: item.vodId,
             vodName: item.vodName,
-            episodeName: item.episodeName,
+            episodeName: item.episodeName.isEmpty
+                ? reboundBridge?.episodeName ?? item.episodeName
+                : item.episodeName,
             // 预取命中才带线路：线路/路由/命中线路/集下标必须成对，缺路由时
             // 换集会拿父目录 id 去问站点（站源判为业务错误）。
-            flag: folderLines?.flag ?? item.flag,
-            playbackFlag: folderLines?.playbackFlag,
-            episodeIndex: folderLines?.episodeIndex ?? 0,
-            playLines: folderLines?.lines ?? const [],
-            lineRoutes: folderLines?.routes ?? const {},
+            flag: folderLines?.flag ?? reboundBridge?.flag ?? item.flag,
+            playbackFlag:
+                folderLines?.playbackFlag ?? reboundBridge?.playbackFlag,
+            episodeIndex:
+                folderLines?.episodeIndex ?? reboundBridge?.episodeIndex ?? 0,
+            playLines: folderLines?.lines ?? reboundBridge?.lines ?? const [],
+            lineRoutes:
+                folderLines?.routes ?? reboundBridge?.routes ?? const {},
             // 续播后再写进度必须保留同一个入口目标，否则这条历史会被刚解析出的
             // 可播地址覆盖（下一次续播又失败）。
             startPosition: Duration(milliseconds: item.positionMs),
@@ -235,59 +272,37 @@ Future<String?> _tryOriginalSource(
   }
 }
 
-/// 用原配置打开详情页：站点、线路、集入口都来自那份配置，**不**切生效配置。
-Future<void> _openDetailFromSource(
-  BuildContext context,
-  AppState state,
-  PlaybackHistory item,
-  PlaybackSourceContext sourceContext,
-  Site site, {
-  DetailEntryTrace? entryTrace,
-}) async {
-  entryTrace?.routePushed();
-  await Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => DetailPage(
-        state: state,
-        vod: Vod(vodId: item.vodId, vodName: item.vodName, vodPic: item.vodPic),
-        historyFlag: item.flag,
-        historyEpisodeId: item.episodeId,
-        resumeSeed: resumeSeedOf(item),
-        sourceContext: sourceContext,
-        sourceSiteKey: site.key,
-        entryTrace: entryTrace,
-      ),
-    ),
-  );
-}
-
-/// 原来源与当前配置都不可用：仍按导航详情打开已保存的条目。
-///
-/// 与 [openHistoryDetail] 的缺站点分支同一结果：空 `vodId` 让详情页走
-/// TMDB/换源的导航形态，绝不拿旧站点 id 去请求当前站点。
-Future<void> _openMissingSiteDetail(
+/// 使用原配置；如果原站点不存在，只带作品身份打开导航详情。
+Future<void> _openOriginalHistoryDetail(
   BuildContext context,
   AppState state,
   PlaybackHistory item, {
+  PlaybackSourceContext? sourceContext,
+  Site? site,
   DetailEntryTrace? entryTrace,
 }) async {
+  bool current() =>
+      context.mounted && ModalRoute.of(context)?.isCurrent != false;
+  final vod = await state.historyDetailVod(
+    item,
+    site: site,
+    serviceOverride: sourceContext?.service,
+    isCurrent: current,
+  );
+  if (!context.mounted || !current()) return;
+  final keepResume = site == null || vod.vodId == item.vodId;
   entryTrace?.routePushed();
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
       builder: (_) => DetailPage(
         state: state,
+        vod: vod,
+        historyFlag: keepResume ? item.flag : '',
+        historyEpisodeId: keepResume ? item.episodeId : '',
+        resumeSeed: keepResume ? resumeSeedOf(item) : null,
+        sourceContext: sourceContext,
+        sourceSiteKey: site?.key ?? '',
         entryTrace: entryTrace,
-        vod: Vod(
-          vodId: '',
-          vodName: item.vodName,
-          vodPic: item.vodPic,
-          extra: item.hasTmdbIdentity
-              ? {'tmdb_id': item.tmdbId, 'media_type': item.mediaType}
-              : const {},
-        ),
-        historyFlag: item.flag,
-        historyEpisodeId: item.episodeId,
-        resumeSeed: resumeSeedOf(item),
       ),
     ),
   );

@@ -59,6 +59,7 @@ import 'package:webhtv_pc/ui/viewing_report_page.dart';
 import 'package:webhtv_pc/ui/wallpaper_backdrop.dart';
 
 import 'support/detail_test_seams.dart';
+import 'support/settle_viewing_report.dart';
 import 'support/test_fonts.dart';
 import 'viewing_report_v2_fixture.dart';
 
@@ -756,7 +757,7 @@ void main() {
       await _capture(tester, root, 'recommendation-insets-source');
       expectRecommendationInsets();
 
-      // Cast -> person work opens the production navigation-detail route.
+      // Cast -> person work falls back to navigation detail after a site miss.
       await reveal('tmdb-person-8', .45);
       await tester.tap(key('tmdb-person-8'));
       await tester.pumpAndSettle();
@@ -773,9 +774,19 @@ void main() {
       );
       final personPanes = bodyPaneCount(find.byType(TmdbPersonPage));
       await reveal('tmdb-person-work-movie:94', .45);
+      final currentSite = Site(
+        key: 'current',
+        name: '当前站',
+        type: 1,
+        api: 'https://fixture.test/api',
+        indexs: 0,
+      );
+      rich.currentSite = currentSite;
       await tester.tap(key('tmdb-person-work-movie:94'));
       await tester.pumpAndSettle();
+      expect(rich.siteSearches, [(currentSite, '回到海边', true)]);
       final workPage = tester.widget<DetailPage>(find.byType(DetailPage));
+      expect(workPage.siteOverride, same(currentSite));
       expect(workPage.vod.vodId, isEmpty);
       expect(workPage.vod.extra['tmdb_id'], 94);
       expect(rich.tmdb.identity?.tmdbId, 94);
@@ -1225,7 +1236,7 @@ void main() {
     expect(groupTitle, findsNWidgets(2));
     expect(find.text('2 条'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('history-viewing-report')));
-    await tester.pumpAndSettle();
+    await settleViewingReport(tester);
     expect(find.byType(ViewingReportPage), findsOneWidget);
     Navigator.of(tester.element(find.byType(ViewingReportPage))).pop();
     await tester.pumpAndSettle();
@@ -1416,6 +1427,7 @@ void main() {
         metadataOverride: viewingReportFixtureMetadata,
       ),
     );
+    await settleViewingReport(tester);
     _expectUnframed(find.text('观看时长'));
     await _capture(tester, root, 'viewing-report');
   });
@@ -1541,6 +1553,22 @@ class _RichDetailState extends AppState {
       );
 
   final Vod vod;
+  Site? currentSite;
+  final siteSearches = <(Site, String, bool)>[];
+
+  @override
+  Site? get selectedSite => currentSite;
+
+  @override
+  Future<SiteResult?> search(
+    Site site, {
+    required String keyword,
+    int page = 1,
+    bool quick = false,
+  }) async {
+    siteSearches.add((site, keyword, quick));
+    return SiteResult(list: const []);
+  }
 
   @override
   bool get externalMetaEnabled => true;

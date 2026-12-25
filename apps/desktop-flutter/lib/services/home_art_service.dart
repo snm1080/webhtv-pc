@@ -26,11 +26,14 @@ import '../core/home_feed.dart';
 import '../core/meta_pipeline.dart';
 import '../core/meta_source.dart';
 import '../core/protocol.dart';
+import '../core/resume_episode.dart';
+import '../core/playback.dart' show parseVodPlayLines;
 import '../core/source_meta_resolver.dart';
 import '../core/tmdb_detail_model.dart';
 import '../core/tmdb_identity.dart';
+import '../core/tmdb_match_policy.dart';
 import '../core/tmdb_media.dart';
-import '../core/tmdb_title.dart';
+import '../core/tmdb_title.dart' show firstYear;
 import 'external_meta_service.dart';
 import 'tmdb_service.dart';
 import 'storage.dart';
@@ -45,6 +48,9 @@ import 'storage.dart';
 class HomeMeta {
   const HomeMeta({
     this.title = '',
+    this.episodeLabel = '',
+    this.episodeSourceName = '',
+    this.episodeIdentity,
     this.poster,
     this.backdrop,
     this.backdrops = const [],
@@ -58,6 +64,11 @@ class HomeMeta {
   /// 首页 hero 与卡片跟着用它，两边才不会出现「首页叫原始名、详情页叫刮削名」。
   /// 空串表示没有，页面保留站点原名。
   final String title;
+
+  /// 首页续播的 TMDB 刮削集名；空串表示沿用来源集名。
+  final String episodeLabel;
+  final String episodeSourceName;
+  final TmdbIdentity? episodeIdentity;
 
   final String? poster;
   final String? backdrop;
@@ -79,6 +90,11 @@ typedef HomeArtLoader = Future<Map<String, Object?>> Function(
   TmdbIdentity identity,
 );
 
+typedef HomeEpisodeLoader = Future<List<TmdbEpisode>> Function(
+  TmdbItem item,
+  int seasonNumber,
+);
+
 class _HomeMetaEntry {
   const _HomeMetaEntry({
     required this.key,
@@ -95,6 +111,8 @@ class _HomeMetaEntry {
     this.source,
     this.siteName = '',
     this.pinned,
+    this.episodeName = '',
+    this.resolveEpisodeTitle = false,
   });
 
   final String key;
@@ -111,19 +129,26 @@ class _HomeMetaEntry {
   final Future<Vod?> Function()? source;
   final String siteName;
   final MetaIdentity? pinned;
+  final String episodeName;
+  final bool resolveEpisodeTitle;
 }
 
 /// 首页取图服务。
 class HomeMetaService {
-  HomeMetaService({required TmdbService tmdb, HomeArtLoader? loader})
-    : _tmdb = tmdb,
-      _load =
-          loader ??
-          // 首页只要图，相关推荐那一坨不追加：同一个缓存键下少掉一大段响应体。
-          ((identity) => tmdb.detail(_itemOf(identity), includeRelated: false));
+  HomeMetaService({
+    required TmdbService tmdb,
+    HomeArtLoader? loader,
+    HomeEpisodeLoader? episodeLoader,
+  }) : _tmdb = tmdb,
+       _load =
+           loader ??
+           ((identity) =>
+               tmdb.detail(_itemOf(identity), includeRelated: false)),
+       _loadEpisodes = episodeLoader ?? tmdb.seasonEpisodes;
 
   final TmdbService _tmdb;
   final HomeArtLoader _load;
+  final HomeEpisodeLoader _loadEpisodes;
 
   /// 只对**已知 TMDB 身份**的条目取图；返回 key → [HomeMeta]。
   ///
@@ -222,7 +247,7 @@ class HomeMetaService {
     );
   }
 
-  /// 续播保留原始历史身份，复用与追剧/详情相同的逐字段解析。
+  /// 续播优先保留历史身份；首页调用方可请求重验自动身份，再复用详情的逐字段解析。
   Future<Map<String, HomeMeta>> resolveHistory(
     Iterable<PlaybackHistory> items, {
     required Future<TmdbItem?> Function(PlaybackHistory) match,
@@ -231,6 +256,8 @@ class HomeMetaService {
     required MetaPipeline pipeline,
     ExternalMetaService? external,
     MetaIdentity? Function(PlaybackHistory)? pinned,
+    bool revalidateKnownIdentity = false,
+    Set<String> scrapedEpisodeHistoryKeys = const {},
     bool Function()? isCurrent,
     int concurrency = 2,
     Duration timeout = const Duration(seconds: 8),
@@ -247,7 +274,11 @@ class HomeMetaService {
             poster: row.vodPic,
             year: row.vodYear,
             mediaType: TmdbMediaType.parse(row.mediaType),
-            item: row.hasTmdbIdentity
+            episodeName: row.episodeName,
+            resolveEpisodeTitle: scrapedEpisodeHistoryKeys.contains(
+              homeHistoryKey(row),
+            ),
+            item: !revalidateKnownIdentity && row.hasTmdbIdentity
                 ? TmdbItem(
                     tmdbId: row.tmdbId,
                     mediaType: TmdbMediaType.parse(row.mediaType)!,
@@ -287,7 +318,9 @@ class HomeMetaService {
             vodId: entry.key,
             title: entry.item.title,
             poster: entry.item.posterUrl,
-            year: firstYear(entry.item.subtitle) > 0 ? firstYear(entry.item.subtitle).toString() : '',
+            year: firstYear(entry.item.subtitle) > 0
+                ? firstYear(entry.item.subtitle).toString()
+                : '',
             overview: entry.item.overview ?? '',
             mediaType: entry.item.mediaType,
             item: entry.item,
@@ -311,7 +344,8 @@ class HomeMetaService {
     int concurrency = 2,
     Duration timeout = const Duration(seconds: 8),
   }) async {
-    final rows = {for (final entry in entries) entry.key: entry}.values.toList();
+    final rows = {for (final entry in entries) entry.key: entry}.values
+        .toList();
     if (rows.isEmpty) return const {};
     const fields = {
       // 标题也参与：首页 hero 与卡片要显示**刮削名**，与详情页头部同一条规则；
@@ -359,6 +393,7 @@ class HomeMetaService {
                   );
         });
     final details = <TmdbIdentity, Future<Map<String, Object?>>>{};
+    final seasons = <(TmdbIdentity, int), Future<List<TmdbEpisode>>>{};
     final matches = <String, Future<TmdbItem?>>{};
     final sources = <String, Future<Vod?>>{};
     final result = <String, HomeMeta>{};
@@ -383,11 +418,12 @@ class HomeMetaService {
             if (loaded == null) return vod;
             // 部分详情只补简介/线路，不能抹掉历史中已有的来源海报和年份。
             return Vod.fromJson({
-              ...vod.toJson(),
-              ...loaded.toJson(),
-              'vod_pic': _nonEmpty(loaded.vodPic) ?? vod.vodPic,
-              'vod_year': _nonEmpty(loaded.vodYear) ?? vod.vodYear,
-            }) ?? vod;
+                  ...vod.toJson(),
+                  ...loaded.toJson(),
+                  'vod_pic': _nonEmpty(loaded.vodPic) ?? vod.vodPic,
+                  'vod_year': _nonEmpty(loaded.vodYear) ?? vod.vodYear,
+                }) ??
+                vod;
           } catch (_) {
             // 站点被删除或离线时仍可按追剧标题匹配外部元数据。
             return vod;
@@ -401,6 +437,7 @@ class HomeMetaService {
         if (stopped()) return;
         TmdbDetailData? tmdb;
         TmdbIdentity? identity;
+        TmdbItem? matchedItem;
         // 持久化匹配命中会先于匹配器的站点闸门返回；禁用站点只能在这里拦。
         // 推荐/无站点条目没有 siteKey：站点白名单只该拦真实站点，不能把空 key
         // 判成「未在启用站点里」，否则配了白名单的用户会一次性失去全部推荐元数据。
@@ -416,6 +453,7 @@ class HomeMetaService {
               () async => row.item ?? await row.match(),
             );
             if (stopped()) return;
+            matchedItem = item;
             identity = item?.identity;
             if (identity != null) {
               final detail = await details.putIfAbsent(
@@ -434,13 +472,46 @@ class HomeMetaService {
           }
         }
         if (stopped()) return;
+        var episodeLabel = '';
+        if (matchedItem?.mediaType == TmdbMediaType.tv && identity != null &&
+            row.episodeName.isNotEmpty) {
+          final episode = ResumeEpisode(row.episodeName, workTitle: row.title);
+          if (episode.hasSeason) {
+            try {
+              final season = episode.seasonNumber;
+              final episodes = row.resolveEpisodeTitle
+                  ? await seasons.putIfAbsent(
+                      (identity, season),
+                      () => _loadEpisodes(matchedItem!, season),
+                    )
+                  : _tmdb.cachedSeasonEpisodes(identity, season);
+              if (stopped()) return;
+              episodeLabel = episode.scrapedLabel(episodes);
+            } catch (_) {
+              // 分季失败时保留续播条目已有的集号和作品资料。
+            }
+          }
+        }
         MetaFieldSnapshots? snapshots;
         if (usesExternal) {
           final mediaType = identity?.mediaType ?? row.mediaType;
+          final typeName = '${vod.extra['type_name'] ?? ''}'.trim();
+          final evidence = extractSourceEpisodeEvidence(
+            title: vod.vodName,
+            remarks: vod.vodRemarks,
+            playLines: parseVodPlayLines(vod),
+          );
           final query = MetaQuery(
             title: vod.vodName,
             year: firstYear(vod.vodYear ?? ''),
             isTv: mediaType == null ? null : mediaType == TmdbMediaType.tv,
+            episodeCount: evidence.observedCount,
+            sourceKind: detectSourceKind(
+              typeName: typeName,
+              title: vod.vodName,
+              remarks: vod.vodRemarks,
+            ),
+            episodeEvidence: evidence.hasSignal ? evidence : null,
           );
           final pin = row.pinned;
           final queryKey = jsonEncode([
@@ -514,7 +585,9 @@ class HomeMetaService {
           );
         }
         // 详情模型/站源已按背景字段规则提供海报兜底；不能再用宽高猜测将它排除。
-        final backdrop = data.backdropUrls.where((url) => url.trim().isNotEmpty).firstOrNull;
+        final backdrop = data.backdropUrls
+            .where((url) => url.trim().isNotEmpty)
+            .firstOrNull;
         result[row.key] = HomeMeta(
           title: _nonEmpty(data.title) ?? '',
           poster: _nonEmpty(data.posterUrl),
@@ -524,6 +597,9 @@ class HomeMetaService {
           genres: data.genres.take(3).toList(),
           year: _yearOf({'release_date': data.releaseDate}),
           rating: data.rating,
+          episodeLabel: episodeLabel,
+          episodeSourceName: row.episodeName,
+          episodeIdentity: episodeLabel.isEmpty ? null : identity,
         );
       }
     }

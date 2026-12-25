@@ -6,7 +6,7 @@
 /// 按钮 + 悬停停表」，硬塞进去等于把一个已锁死的组件改成双模式。
 ///
 /// 但**遮罩配方与切换节奏是逐字继承它的**：顶部 0.42 保画面、底部压到不透明保
-/// 白字可读；600ms 交叉淡入。差别只在单张停留：这里 8 秒，因为每张要读两行中文。
+/// 白字可读；600ms 交叉淡入。单张停留 8 秒，留出读取片名、简介与元信息并操作按钮的时间。
 ///
 /// 手动切张有四条路（2026-11-22 补）：贴边左右箭头（主通道）、24×24 命中区的
 /// 指示点、横向拖/甩、键盘 ←/→。原先只有 6px 的指示点——用户反馈「很难才点到」，
@@ -15,6 +15,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show KeyDownEvent, LogicalKeyboardKey;
 
@@ -23,6 +24,7 @@ import 'glass_widgets.dart';
 import 'poster_image.dart';
 import 'backdrop_scrim.dart';
 import 'common.dart' show TagChip;
+import 'cinematic_title.dart';
 import 'image_header_scope.dart' show imageHeadersOrNull;
 import 'app_motion.dart' show reducedMotionOf;
 import 'tokens.dart';
@@ -30,7 +32,7 @@ import 'tokens.dart';
 /// 单张停留时长。
 ///
 /// 比详情页背景的 5s（`TmdbBackdropRotation.interval`，纯图片）长 3 秒：
-/// hero 上要读的是「标题 + 理由行 + 两个按钮」，5 秒没有读完的余量。
+/// hero 要读片名、元信息、简介与理由，还要操作按钮，5 秒没有读完的余量。
 const Duration homeHeroInterval = Duration(seconds: 8);
 
 /// 指示点的**命中区**边长。视觉圆点仍是 6（见 _HeroDot）。
@@ -72,6 +74,8 @@ class HomeHero extends StatefulWidget {
     this.paintImage = true,
     this.onIndexChanged,
     this.initialIndex = 0,
+    this.presentedItemKey,
+    this.onTiming,
   });
 
   /// 非空。空的情况由页面画空态，不进来。
@@ -89,6 +93,8 @@ class HomeHero extends StatefulWidget {
   /// 挂载时的默认选中项。首页把「当前作品」存在会话里，返回时必须从这一张开始，
   /// 否则列表恢复了、轮播却退回第一张。
   final int initialIndex;
+  final ValueListenable<String?>? presentedItemKey;
+  final ValueChanged<String>? onTiming;
 
   @override
   State<HomeHero> createState() => _HomeHeroState();
@@ -97,18 +103,23 @@ class HomeHero extends StatefulWidget {
 class _HomeHeroState extends State<HomeHero> {
   Timer? _timer;
   int _index = 0;
+  String? _localPresentedKey;
+  String? _localPresentedUrl;
+  String? _pauseReason;
+  final Stopwatch _timing = Stopwatch()..start();
 
-  /// 指针停在**会挡住阅读或操作**的控件上的区域数。桌面端（尤其触控板）很常见：
-  /// 鼠标只是路过就把幻灯片换掉，等于读一半被抽走。
-  ///
-  /// 计数而不是布尔：从内容块直接滑到箭头上时，两块会先 exit 再 enter，布尔会在
-  /// 中间那一帧把轮播重新起表——用户看到的就是「停下来又走了」。
-  int _hoverRegions = 0;
+  /// 各暂停区域的悬停指针数。MouseRegion 移除时不发 onExit，需按区域清理，
+  /// 不能一起清掉仍悬停的阅读内容。
+  final Map<Object, int> _hoverRegions = <Object, int>{};
+  static const Object _contentHover = 'content';
+  static const Object _dotsHover = 'dots';
+  static const Object _previousArrowHover = 'previous-arrow';
+  static const Object _nextArrowHover = 'next-arrow';
 
   /// 本次横向拖拽累计的位移。onHorizontalDragEnd 只给速度，慢拖的人速度为 0。
   double _dragDx = 0;
 
-  bool get _pointerInside => _hoverRegions > 0;
+  bool get _pointerInside => _hoverRegions.isNotEmpty;
 
   bool _reduced = false;
 
@@ -119,6 +130,7 @@ class _HomeHeroState extends State<HomeHero> {
   @override
   void initState() {
     super.initState();
+    widget.presentedItemKey?.addListener(_onPresentedItemChanged);
     if (widget.initialIndex > 0) {
       _index = widget.initialIndex.clamp(0, widget.items.length - 1);
     }
@@ -145,7 +157,24 @@ class _HomeHeroState extends State<HomeHero> {
   void _preloadAround(int index) {
     final items = widget.items;
     if (items.isEmpty) return;
-    final targets = {index % items.length, (index + 1) % items.length};
+    final activeUrls = <String>{
+      for (final item in items)
+        ?(_nonEmpty(item.backdrop) ?? _nonEmpty(item.poster)),
+    };
+    _preloaded.removeWhere((url) => !activeUrls.contains(url));
+    final len = items.length;
+    final targets = <int>{
+      index % len,
+      (index + 1) % len,
+      (index - 1 + len) % len,
+    };
+    if (len > 2) {
+      final ahead = items[(index + 2) % len];
+      final aheadUrl = _nonEmpty(ahead.backdrop) ?? _nonEmpty(ahead.poster);
+      if (aheadUrl != null && Uri.tryParse(aheadUrl)?.scheme == 'file') {
+        targets.add((index + 2) % len);
+      }
+    }
     for (final at in targets) {
       final item = items[at];
       final url = _nonEmpty(item.backdrop) ?? _nonEmpty(item.poster);
@@ -166,19 +195,38 @@ class _HomeHeroState extends State<HomeHero> {
   @override
   void didUpdateWidget(HomeHero oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.presentedItemKey != widget.presentedItemKey) {
+      oldWidget.presentedItemKey?.removeListener(_onPresentedItemChanged);
+      widget.presentedItemKey?.addListener(_onPresentedItemChanged);
+    }
     // 后台补充候选时保持正在看的作品，不能每加一张就跳回第一张。
     if (oldWidget.items.isNotEmpty) {
       final key = oldWidget.items[_index % oldWidget.items.length].key;
       final next = widget.items.indexWhere((item) => item.key == key);
-      _index = next < 0 ? 0 : next;
+      _index = next >= 0
+          ? next
+          : (widget.items.isEmpty
+                ? 0
+                : _index.clamp(0, widget.items.length - 1));
     }
-    _syncTimer();
+    if (widget.items.length <= 1) {
+      _clearHover(_previousArrowHover);
+      _clearHover(_nextArrowHover);
+      _clearHover(_dotsHover);
+    }
+    if (widget.items.isEmpty) _clearHover(_contentHover);
+    if (oldWidget.interval != widget.interval) {
+      _restart();
+    } else {
+      _syncTimer();
+    }
     _preloadAround(_index);
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    widget.presentedItemKey?.removeListener(_onPresentedItemChanged);
     super.dispose();
   }
 
@@ -190,18 +238,81 @@ class _HomeHeroState extends State<HomeHero> {
   /// 其中一条原因）。
   bool get _rotatable => widget.items.length > 1 && !_pointerInside;
 
+  bool get _presentationReady {
+    if (widget.items.isEmpty) return false;
+    final item = widget.items[_index % widget.items.length];
+    final presented = widget.presentedItemKey;
+    if (presented != null) return presented.value == item.key;
+    final backdrop = _nonEmpty(item.backdrop);
+    final poster = _nonEmpty(item.poster);
+    final paintsImage =
+        (widget.paintImage && backdrop != null) ||
+        (backdrop == null && poster != null);
+    return !paintsImage ||
+        (_localPresentedKey == item.key &&
+            _localPresentedUrl == (backdrop ?? poster));
+  }
+
+  void _onPresentedItemChanged() {
+    if (mounted) _syncTimer();
+  }
+
+  void _onLocalFirstFrame(HomeItem item) {
+    if (!mounted ||
+        widget.items.isEmpty ||
+        widget.items[_index % widget.items.length].key != item.key) {
+      return;
+    }
+    final current = widget.items[_index % widget.items.length];
+    final url = _nonEmpty(item.backdrop) ?? _nonEmpty(item.poster);
+    if (url != (_nonEmpty(current.backdrop) ?? _nonEmpty(current.poster))) return;
+    _localPresentedKey = item.key;
+    _localPresentedUrl = url;
+    _syncTimer();
+  }
+
   void _syncTimer() {
     final route = ModalRoute.of(context);
     final isCurrent = route?.isCurrent ?? true;
     final animationsEnabled = TickerMode.valuesOf(context).enabled;
-    if (!_rotatable || !isCurrent || !animationsEnabled) {
+    if (!_rotatable ||
+        !isCurrent ||
+        !animationsEnabled ||
+        !_presentationReady) {
       _timer?.cancel();
       _timer = null;
+      final reason = !isCurrent
+          ? 'covered'
+          : !animationsEnabled
+          ? 'ticker'
+          : _pointerInside
+          ? 'hover'
+          : widget.items.length <= 1
+          ? 'single'
+          : 'waiting_frame';
+      if (_pauseReason != reason) {
+        _pauseReason = reason;
+        widget.onTiming?.call(
+          'event=pause index=$_index reason=$reason elapsedMs=${_timing.elapsedMilliseconds}',
+        );
+      }
       return;
     }
-    _timer ??= Timer.periodic(widget.interval, (_) {
+    if (_timer != null) return;
+    _pauseReason = null;
+    final startedAt = _timing.elapsedMilliseconds;
+    widget.onTiming?.call(
+      'event=dwell_start index=$_index count=${widget.items.length} intervalMs=${widget.interval.inMilliseconds} elapsedMs=$startedAt',
+    );
+    _timer = Timer(widget.interval, () {
       if (!mounted) return;
+      _timer = null;
+      final from = _index;
+      widget.onTiming?.call(
+        'event=advance from=$from to=${(_index + 1) % widget.items.length} dwellMs=${_timing.elapsedMilliseconds - startedAt} elapsedMs=${_timing.elapsedMilliseconds}',
+      );
       _setIndex((_index + 1) % widget.items.length);
+      _syncTimer();
     });
   }
 
@@ -215,10 +326,28 @@ class _HomeHeroState extends State<HomeHero> {
     _syncTimer();
   }
 
-  void _reportHover(bool inside) {
+  void _reportHover(Object region, bool inside) {
     final was = _pointerInside;
-    _hoverRegions += inside ? 1 : -1;
-    if (_hoverRegions < 0) _hoverRegions = 0;
+    if (inside) {
+      _hoverRegions.update(region, (count) => count + 1, ifAbsent: () => 1);
+    } else {
+      final count = _hoverRegions[region] ?? 0;
+      if (count <= 1) {
+        _hoverRegions.remove(region);
+      } else {
+        _hoverRegions[region] = count - 1;
+      }
+    }
+    _syncHoverTimer(was);
+  }
+
+  void _clearHover(Object region) {
+    final was = _pointerInside;
+    _hoverRegions.remove(region);
+    _syncHoverTimer(was);
+  }
+
+  void _syncHoverTimer(bool was) {
     if (was == _pointerInside) return;
     setState(() {});
     _restart();
@@ -270,7 +399,10 @@ class _HomeHeroState extends State<HomeHero> {
     //   把 2:3 的图拉成 2.4:1 的宽幅只会得到一张糊图，"放大"不产生信息。
     final Widget field = backdrop != null
         ? PosterImage(
+            key: ValueKey(item.key),
             url: backdrop,
+            onFirstFrame: () => _onLocalFirstFrame(item),
+            onImageError: () => _onLocalFirstFrame(item),
             fit: BoxFit.cover,
             alignment: Alignment.topCenter,
           )
@@ -374,8 +506,8 @@ class _HomeHeroState extends State<HomeHero> {
                   // 永远不轮播——桌面用户的指针大半时间在窗口内。停表区因此是内容块
                   // + 左右箭头 + 指示点这三块；画面其余地方照常轮播。
                   child: MouseRegion(
-                    onEnter: (_) => _reportHover(true),
-                    onExit: (_) => _reportHover(false),
+                    onEnter: (_) => _reportHover(_contentHover, true),
+                    onExit: (_) => _reportHover(_contentHover, false),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisSize: MainAxisSize.min,
@@ -393,6 +525,8 @@ class _HomeHeroState extends State<HomeHero> {
                                 height: tileHeight,
                                 child: PosterImage(
                                   url: poster,
+                                  onFirstFrame: () => _onLocalFirstFrame(item),
+                                  onImageError: () => _onLocalFirstFrame(item),
                                   // 按显示尺寸解码：既不欠采样，也不留原图尺寸的位图。
                                   cacheWidth:
                                       (tileWidth *
@@ -432,6 +566,7 @@ class _HomeHeroState extends State<HomeHero> {
                     child: ExcludeFocus(
                       child: _arrow(
                         key: const ValueKey('home-hero-prev'),
+                        hoverRegion: _previousArrowHover,
                         icon: Icons.chevron_left,
                         tooltip: '上一张',
                         onPressed: () => _step(-1),
@@ -447,6 +582,7 @@ class _HomeHeroState extends State<HomeHero> {
                     child: ExcludeFocus(
                       child: _arrow(
                         key: const ValueKey('home-hero-next'),
+                        hoverRegion: _nextArrowHover,
                         icon: Icons.chevron_right,
                         tooltip: '下一张',
                         onPressed: () => _step(1),
@@ -460,8 +596,8 @@ class _HomeHeroState extends State<HomeHero> {
                   child: MouseRegion(
                     // 指针压在指示点上时也要停表：8 秒一到画面被抽走，「正在瞄」的
                     // 那一下就成了白瞄——这也是原先「点不到」体感的一半来源。
-                    onEnter: (_) => _reportHover(true),
-                    onExit: (_) => _reportHover(false),
+                    onEnter: (_) => _reportHover(_dotsHover, true),
+                    onExit: (_) => _reportHover(_dotsHover, false),
                     child: Row(
                       key: const ValueKey('home-hero-dots'),
                       mainAxisSize: MainAxisSize.min,
@@ -489,14 +625,15 @@ class _HomeHeroState extends State<HomeHero> {
   /// 不存在，而这颗按钮要解决的正是「找不到怎么换」。
   Widget _arrow({
     required Key key,
+    required Object hoverRegion,
     required IconData icon,
     required String tooltip,
     required VoidCallback onPressed,
   }) {
     final scheme = Theme.of(context).colorScheme;
     return MouseRegion(
-      onEnter: (_) => _reportHover(true),
-      onExit: (_) => _reportHover(false),
+      onEnter: (_) => _reportHover(hoverRegion, true),
+      onExit: (_) => _reportHover(hoverRegion, false),
       child: GlassPane(
         blurBackdrop: false,
         borderRadius: BorderRadius.circular(22),
@@ -544,6 +681,44 @@ class _HomeHeroState extends State<HomeHero> {
   }
 }
 
+class _HomeHeroSubtitleMeta {
+  const _HomeHeroSubtitleMeta({this.year, this.rating});
+
+  final String? year;
+  final double? rating;
+}
+
+final _homeHeroYearPattern = RegExp(r'^\d{4}$');
+
+_HomeHeroSubtitleMeta _parseHomeHeroSubtitle(String subtitle) {
+  final parts = subtitle
+      .split('·')
+      .map((part) => part.trim())
+      .where((part) => part.isNotEmpty)
+      .toList();
+  if (parts.isEmpty) return const _HomeHeroSubtitleMeta();
+
+  String? year;
+  double? rating;
+  for (final part in parts) {
+    if (year == null && _homeHeroYearPattern.hasMatch(part)) {
+      year = part;
+      continue;
+    }
+    final value = double.tryParse(part);
+    if (rating == null &&
+        value != null &&
+        value.isFinite &&
+        value > 0 &&
+        value <= 10) {
+      rating = value;
+      continue;
+    }
+    return const _HomeHeroSubtitleMeta();
+  }
+  return _HomeHeroSubtitleMeta(year: year, rating: rating);
+}
+
 class _HeroCopy extends StatelessWidget {
   const _HeroCopy({
     required this.item,
@@ -560,20 +735,52 @@ class _HeroCopy extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = theme.colorScheme;
+    final subtitleMeta = _parseHomeHeroSubtitle(item.subtitle);
+    final hasStructuredSubtitle =
+        subtitleMeta.year != null || subtitleMeta.rating != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          item.title,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        CinematicTitle(
+          text: item.title,
+          scale: CinematicTitleScale.hero,
           style: theme.textTheme.headlineMedium?.copyWith(
-            fontWeight: AppWeight.title,
             color: scheme.onSurface,
           ),
         ),
-        if (item.subtitle.isNotEmpty)
+        if (hasStructuredSubtitle || item.tags.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: AppSpace.xs),
+            child: Wrap(
+              key: const ValueKey('home-hero-metadata-row'),
+              spacing: AppSpace.sm,
+              runSpacing: AppSpace.xs,
+              children: [
+                if (subtitleMeta.year case final year?)
+                  TagChip(keyValue: 'home-hero-year', label: year),
+                for (final tag in item.tags) TagChip(label: tag),
+              ],
+            ),
+          ),
+        if (subtitleMeta.rating case final rating?)
+          Padding(
+            padding: const EdgeInsets.only(top: AppSpace.xs),
+            child: Wrap(
+              key: const ValueKey('home-hero-rating-row'),
+              spacing: AppSpace.sm,
+              runSpacing: AppSpace.xs,
+              children: [
+                TagChip(
+                  keyValue: 'home-hero-rating',
+                  label: '评分 ${rating.toStringAsFixed(1)}',
+                  icon: Icons.star,
+                  emphasized: true,
+                ),
+              ],
+            ),
+          )
+        else if (!hasStructuredSubtitle && item.subtitle.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: AppSpace.xs),
             child: Text(
@@ -585,17 +792,6 @@ class _HeroCopy extends StatelessWidget {
               ),
             ),
           ),
-        // 类型标签：同样是那一次 `detail()` 里的 `genres`。与详情页同一套静态
-        // `TagChip`（底色 surfaceContainerHighest、不可点），不另造一种「首页标签」。
-        if (item.tags.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: AppSpace.sm),
-            child: Wrap(
-              spacing: AppSpace.sm,
-              runSpacing: AppSpace.xs,
-              children: [for (final tag in item.tags) TagChip(label: tag)],
-            ),
-          ),
         // 简介：随取图那次 `detail()` 一起回来的，没有就不画（不占位）。
         if (item.overview.isNotEmpty)
           Padding(
@@ -603,12 +799,13 @@ class _HeroCopy extends StatelessWidget {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: Text(
+                key: const ValueKey('home-hero-overview'),
                 item.overview,
-                maxLines: 2,
+                maxLines: MediaQuery.sizeOf(context).width >= 900 ? 3 : 2,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
+                style: theme.textTheme.bodyLarge?.copyWith(
                   color: scheme.onSurfaceVariant.withValues(alpha: 0.92),
-                  height: 1.45,
+                  height: 1.5,
                 ),
               ),
             ),

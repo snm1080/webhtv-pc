@@ -1,5 +1,7 @@
 package webhtv.spider;
 
+import com.github.catvod.crawler.SpiderDebug;
+
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -34,6 +36,7 @@ public final class CatVodSpiderAdapter extends Spider {
     private final android.content.Context context;
     private final String targetClassName;
     private boolean inited;
+    private boolean initializing;
     private boolean closed;
 
     public CatVodSpiderAdapter(Object catVodSpider, android.content.Context context) {
@@ -72,11 +75,19 @@ public final class CatVodSpiderAdapter extends Spider {
      */
     @Override
     public void init(String extend) {
-        if (inited) {
-            return;
+        synchronized (this) {
+            if (inited) return;
+            // 不持锁执行站源：源可能等待另一线程回调 init，进行中的调用必须直接失败。
+            if (initializing) {
+                throw new IllegalStateException("CatVod init 重入：" + targetClassName);
+            }
+            initializing = true;
         }
         String text = extend == null ? "" : extend;
+        boolean completed = false;
+        Throwable initFailure = null;
         try {
+            SpiderDebug.beginInit();
             Method twoArg = findOptional("init", android.content.Context.class, String.class);
             if (twoArg != null) {
                 twoArg.invoke(target, context, text);
@@ -85,7 +96,7 @@ public final class CatVodSpiderAdapter extends Spider {
                         .getMethod("init", android.content.Context.class)
                         .invoke(target, context);
             }
-            inited = true;
+            completed = true;
         } catch (InvocationTargetException error) {
             // 反射边界先落完整栈再映射：mapFailure 会把异常**重新包一层**，
             // 打包后的栈只剩「xxx 调用失败」的摘要与其 cause，站源自己的帧极易被上层
@@ -96,15 +107,39 @@ public final class CatVodSpiderAdapter extends Spider {
             // 只看最内层就会把它当成普通异常，用户拿不到「缺哪个 Android 类」这条信息。
             RuntimeException mapped = mapFailure("CatVod init", error.getTargetException());
             if (mapped instanceof UnsupportedOperationException unsupported) {
+                initFailure = unsupported;
                 throw unsupported;
             }
-            throw new IllegalStateException(
+            String abi = SpiderDebug.initAbi();
+            if (abi != null && !abi.isEmpty() && mapped instanceof IllegalStateException) {
+                UnsupportedOperationException unsupported = new UnsupportedOperationException(abiMessage(abi), mapped);
+                initFailure = unsupported;
+                throw unsupported;
+            }
+            IllegalStateException failure = new IllegalStateException(
                     "CatVod init 失败：" + targetClassName + "：" + mapped.getMessage(),
                     mapped);
+            initFailure = failure;
+            throw failure;
         } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException(
+            IllegalStateException failure = new IllegalStateException(
                     "CatVod init 失败：" + targetClassName + "：找不到可用的 init(Context[, String])",
                     error);
+            initFailure = failure;
+            throw failure;
+        } catch (RuntimeException | Error error) {
+            initFailure = error;
+            throw error;
+        } finally {
+            synchronized (this) {
+                inited = completed;
+                initializing = false;
+            }
+            try {
+                if (!completed) releaseWasmOwners(initFailure);
+            } finally {
+                SpiderDebug.endInit();
+            }
         }
     }
 
@@ -124,6 +159,37 @@ public final class CatVodSpiderAdapter extends Spider {
             Ipc.log("CatVod destroy 失败：" + targetClassName + "：" + innermost(error.getTargetException()));
         } catch (ReflectiveOperationException | RuntimeException error) {
             Ipc.log("CatVod destroy 失败：" + targetClassName + "：" + error);
+        } finally {
+            closeWasmOwners(null);
+        }
+    }
+
+    /** Close the CatVod spider's WASM owner even when plugin lifecycle hooks skip super. */
+    private void closeWasmOwners(Throwable primaryFailure) {
+        Throwable cleanupFailure = null;
+        if (target instanceof com.github.catvod.crawler.Spider spider) {
+            try {
+                spider.closeWasm();
+            } catch (RuntimeException | Error error) {
+                if (cleanupFailure == null) cleanupFailure = error;
+                else cleanupFailure.addSuppressed(error);
+            }
+        }
+        if (cleanupFailure != null) {
+            if (primaryFailure != null) primaryFailure.addSuppressed(cleanupFailure);
+            else if (cleanupFailure instanceof RuntimeException runtime) throw runtime;
+            else throw (Error) cleanupFailure;
+        }
+    }
+
+    private void releaseWasmOwners(Throwable primaryFailure) {
+        if (!(target instanceof com.github.catvod.crawler.Spider spider)) return;
+        try {
+            spider.releaseWasmForRetry();
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (primaryFailure != null) primaryFailure.addSuppressed(cleanupFailure);
+            else if (cleanupFailure instanceof RuntimeException runtime) throw runtime;
+            else throw (Error) cleanupFailure;
         }
     }
 
@@ -395,7 +461,15 @@ public final class CatVodSpiderAdapter extends Spider {
     }
 
     /** 加载与调用共用诊断；链接错误不等同于缺失 Android 类。 */
+    private static String abiMessage(String abi) {
+        return "站源原生库与桌面 JVM 架构不兼容（" + abi + "）。可在配置页选择兼容的安卓设备运行。";
+    }
+
     static String unsupportedAndroidMessage(Throwable error) {
+        if (error instanceof UnsatisfiedLinkError) {
+            String abi = SpiderDebug.incompatibleAbi(error.getMessage());
+            if (abi != null) return abiMessage(abi);
+        }
         String missing = missingClass(error);
         String detail = error.getClass().getName();
         if (error.getMessage() != null && !error.getMessage().isBlank()) {
@@ -432,6 +506,34 @@ public final class CatVodSpiderAdapter extends Spider {
 
     // ---------------------------------------------------------------- JSON
 
+    /**
+     * 壳的「宿主准入」信封不是内容。
+     *
+     * <p>为什么必须在适配层拦下：FishGuard 一类加固壳在自带原生库没给这个宿主放行时，会把每个
+     * 取内容的方法都答成 {@code {"hostAdmission":"pending","list":[{"vod_id":"__host_pending__",…}]}}。
+     * 这份信封形状上是合法 JSON 对象，照常整形就会在首页显示一条「爬虫组件加载中，请稍候」的
+     * **假影片**，用户无法区分「源坏了」和「还在加载」。抛 {@code UnsupportedOperationException}
+     * 走的是既有的「站在本宿主不可用」通道（{@code SidecarServer} → {@code ERROR_UNSUPPORTED}），
+     * 界面因此能如实说明原因。
+     *
+     * <p>放行值白名单只列 {@code ready}/{@code ok}：实测只见过 {@code pending}，而加固库放行后壳
+     * 直接返回站源真实 JSON、不再带这个键；留白名单是为了将来出现「已放行但仍带键」的壳不被误拦。
+     */
+    private static void rejectHostAdmission(String method, Map<String, Object> parsed) {
+        Object admission = parsed.get("hostAdmission");
+        if (admission == null) {
+            return;
+        }
+        String value = String.valueOf(admission).trim().toLowerCase(java.util.Locale.ROOT);
+        if (value.equals("ready") || value.equals("ok")) {
+            return;
+        }
+        throw new UnsupportedOperationException(
+                "该站源需要它自带的安卓原生加固库放行才出内容（" + method + " 返回 hostAdmission="
+                        + admission + "）；桌面端没有可加载的 ARM 原生库。"
+                        + "请在「配置导入与管理 → 在安卓环境运行此配置」中改用已连接的安卓设备运行。");
+    }
+
     /** JSON 文本 → Map；{@code null}/空串按「站源没有内容」返回 null（不抛异常）。 */
     private Map<String, Object> asJsonObject(String method, Object raw) {
         if (raw == null) {
@@ -451,6 +553,7 @@ public final class CatVodSpiderAdapter extends Spider {
         if (parsed instanceof Map<?, ?> map) {
             @SuppressWarnings("unchecked")
             Map<String, Object> result = (Map<String, Object>) map;
+            rejectHostAdmission(method, result);
             return result;
         }
         throw new IllegalArgumentException(method + " 返回的不是 JSON 对象：" + preview(text));

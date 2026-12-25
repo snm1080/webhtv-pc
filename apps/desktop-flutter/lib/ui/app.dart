@@ -25,6 +25,7 @@ import '../services/app_paths.dart';
 import '../services/csp_jar_probe.dart' show ShellUnpackTick;
 import '../services/last_config_store.dart';
 import '../services/log_service.dart';
+import '../services/lan_mesh_engine.dart';
 import '../services/session_recovery_store.dart';
 import '../services/startup_trace.dart';
 import '../services/storage.dart';
@@ -244,7 +245,8 @@ class WebHtvApp extends StatefulWidget {
   State<WebHtvApp> createState() => _WebHtvAppState();
 }
 
-class _WebHtvAppState extends State<WebHtvApp> with WindowListener {
+class _WebHtvAppState extends State<WebHtvApp>
+    with WindowListener, WidgetsBindingObserver {
   late final AppState _state;
   late String _observedThemeMode;
   bool _bootstrapped = false;
@@ -257,10 +259,26 @@ class _WebHtvAppState extends State<WebHtvApp> with WindowListener {
     _state.addListener(_onThemeModeChanged);
     // 窗口关闭时标记「正常退出」（崩溃恢复靠它区分强杀）。
     windowManager.addListener(this);
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       StartupTrace.mark('first-frame');
     });
     _bootstrap();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_bootstrapped) {
+      _state.webDavSyncState.setForeground(state == AppLifecycleState.resumed);
+      final lifecycle = switch (state) {
+        AppLifecycleState.resumed => MeshEngineLifecycle.resumed,
+        AppLifecycleState.inactive => MeshEngineLifecycle.inactive,
+        AppLifecycleState.detached => MeshEngineLifecycle.detached,
+        AppLifecycleState.hidden ||
+        AppLifecycleState.paused => MeshEngineLifecycle.paused,
+      };
+      unawaited(_state.lanMesh.onAppLifecycleChanged(lifecycle));
+    }
   }
 
   void _onThemeModeChanged() {
@@ -277,6 +295,15 @@ class _WebHtvAppState extends State<WebHtvApp> with WindowListener {
     if (_state.warmAutoRoutes) unawaited(_state.refreshTmdbAutoRoutes());
     if (!mounted) return;
     setState(() => _bootstrapped = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _state.webDavSyncState.setForeground(
+          WidgetsBinding.instance.lifecycleState == null ||
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed,
+        );
+      }
+    });
     // 主界面在 `_bootstrapped` 置位这一刻已经可交互（§22.2 “首个可交互主界面”），
     // 因此必须先打点、再写标记文件，否则阶段汇总里看不到 `interactive`。
     StartupTrace.mark('interactive');
@@ -312,6 +339,7 @@ class _WebHtvAppState extends State<WebHtvApp> with WindowListener {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     windowManager.removeListener(this);
     _state.removeListener(_onThemeModeChanged);
     // Toast callbacks can retain this root state across the next app session.
@@ -325,6 +353,10 @@ class _WebHtvAppState extends State<WebHtvApp> with WindowListener {
 
   @override
   void onWindowClose() {
+    _state.webDavSyncState.setForeground(false);
+    _state.webDavSyncState.cancel();
+    _state.lanMesh.cancel();
+    unawaited(_state.lanMesh.stopDaemon());
     // 窗口关闭路径不一定会走到 `dispose`，这里必须再标一次。
     _state.endSessionCleanly();
   }
@@ -472,7 +504,7 @@ class _AppShellState extends State<AppShell> {
   // 冷启动一律直达点播区。section 没有持久化恢复逻辑，落点只由这个
   // 初值决定；App 内正常导航不受影响。
   ShellSection _section = ShellSection.browse;
-  Widget? _homeHeroBackdrop;
+  final ValueNotifier<Widget?> _homeHeroBackdrop = ValueNotifier<Widget?>(null);
   String _settingsInitialCategory = SettingsCategory.preferences;
   Key _settingsEntryKey = UniqueKey();
   final GlobalKey _sitePickerButtonKey = GlobalKey();
@@ -1295,6 +1327,7 @@ class _AppShellState extends State<AppShell> {
   @override
   void dispose() {
     _state.removeListener(_onStateChanged);
+    _homeHeroBackdrop.dispose();
     final recoveryToastId = _recoveryToastId;
     if (recoveryToastId != null) {
       WidgetsBinding.instance.addPostFrameCallback(
@@ -1609,7 +1642,7 @@ class _AppShellState extends State<AppShell> {
         ),
     ];
 
-    if (_section != ShellSection.home) _homeHeroBackdrop = null;
+    if (_section != ShellSection.home) _homeHeroBackdrop.value = null;
     final theme = Theme.of(context);
     return ShellNavigationBinding(
       selectedIndex: _section.index,
@@ -1625,94 +1658,94 @@ class _AppShellState extends State<AppShell> {
           ),
         ),
         child: Scaffold(
-          body: WallpaperBackdrop(
-            url: _state.config?.wallpaper,
-            builder: (context, hasWallpaper) {
-              final heroBackdrop = _homeHeroBackdrop;
-              final hasArtwork = heroBackdrop != null || hasWallpaper;
-              return Stack(
-                children: [
-                  // 只允许固定背景延伸到顶栏；滚动内容从顶栏之后开始。
-                  Positioned.fill(child: IgnorePointer(child: heroBackdrop)),
-                  Positioned.fill(
-                    child: ShellDockInsets(
-                      bottom: kShellDockContentClearance,
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          return Padding(
-                            padding: const EdgeInsets.only(
-                              top: kShellContentTopInset,
-                            ),
-                            child: Column(
-                              children: [
-                                if (startupNotifications.isNotEmpty)
-                                  ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                      maxHeight:
-                                          ((constraints.maxHeight -
-                                                      kShellContentTopInset) /
-                                                  3)
-                                              .clamp(0.0, double.infinity),
-                                    ),
-                                    child: SingleChildScrollView(
-                                      primary: false,
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: startupNotifications,
-                                      ),
-                                    ),
+          body: _withShellBackdrop(
+            context,
+            child: Stack(
+              children: [
+                // 只允许固定背景延伸到顶栏；滚动内容从顶栏之后开始。
+                // 轮播切图只刷新背景层，避免每 8 秒整壳重建 HomePage 并重复跑投影查询。
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ValueListenableBuilder<Widget?>(
+                      valueListenable: _homeHeroBackdrop,
+                      builder: (_, heroBackdrop, _) =>
+                          heroBackdrop ?? const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+                Positioned.fill(
+                  child: ShellDockInsets(
+                    bottom: kShellDockContentClearance,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        return Padding(
+                          padding: const EdgeInsets.only(
+                            top: kShellContentTopInset,
+                          ),
+                          child: Column(
+                            children: [
+                              if (startupNotifications.isNotEmpty)
+                                ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxHeight:
+                                        ((constraints.maxHeight -
+                                                    kShellContentTopInset) /
+                                                3)
+                                            .clamp(0.0, double.infinity),
                                   ),
-                                Expanded(
-                                  child: ClipRect(
-                                    child: AppShellTransition(
-                                      sectionIndex: _section.index,
-                                      child: _buildContent(
-                                        hasArtwork: hasArtwork,
-                                      ),
+                                  child: SingleChildScrollView(
+                                    primary: false,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: startupNotifications,
                                     ),
                                   ),
                                 ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                  const Positioned.fill(child: ShellNavigationDock()),
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: Listener(
-                      key: const ValueKey('shell-top-bar-hit-region'),
-                      behavior: HitTestBehavior.opaque,
-                      child: ShellHeader(
-                        integrated: true,
-                        brandMark: _BrandMark(logo: _state.config?.logo),
-                        title: ShellDock.labels[_section.index],
-                        configName: _state.activeRecord?.name,
-                        siteName: _state.selectedSite?.name,
-                        canSelectSite: _state.hasVisibleSite,
-                        version: appVersion,
-                        webHomeLoadError: _state.webHomeLoadError,
-                        diagnosticsSummary: _state.importDiagnosticsSummary,
-                        backdrop: GlassTopBarBackdrop.flatSurface,
-                        onOpenConfig: _openConfigSwitcher,
-                        sitePickerButtonKey: _sitePickerButtonKey,
-                        onOpenSitePicker: () => _openSitePicker(
-                          origin: panelOriginRect(
-                            context,
-                            _sitePickerButtonKey,
+                              Expanded(
+                                child: ClipRect(
+                                  child: AppShellTransition(
+                                    sectionIndex: _section.index,
+                                    child: _buildContent(),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                        onOpenPush: _openPushDialog,
-                      ),
+                        );
+                      },
                     ),
                   ),
-                ],
-              );
-            },
+                ),
+                const Positioned.fill(child: ShellNavigationDock()),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: Listener(
+                    key: const ValueKey('shell-top-bar-hit-region'),
+                    behavior: HitTestBehavior.opaque,
+                    child: ShellHeader(
+                      integrated: true,
+                      brandMark: _BrandMark(logo: _state.config?.logo),
+                      title: ShellDock.labels[_section.index],
+                      configName: _state.activeRecord?.name,
+                      siteName: _state.selectedSite?.name,
+                      canSelectSite: _state.hasVisibleSite,
+                      version: appVersion,
+                      webHomeLoadError: _state.webHomeLoadError,
+                      diagnosticsSummary: _state.importDiagnosticsSummary,
+                      backdrop: GlassTopBarBackdrop.flatSurface,
+                      onOpenConfig: _openConfigSwitcher,
+                      sitePickerButtonKey: _sitePickerButtonKey,
+                      onOpenSitePicker: () => _openSitePicker(
+                        origin: panelOriginRect(context, _sitePickerButtonKey),
+                      ),
+                      onOpenPush: _openPushDialog,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
           // 首次启动的边界提示不可跳过。
           bottomSheet: boundaryAccepted
@@ -1721,6 +1754,13 @@ class _AppShellState extends State<AppShell> {
         ),
       ),
     );
+  }
+
+  Widget _withShellBackdrop(BuildContext context, {required Widget child}) {
+    final backdrop = context.findAncestorWidgetOfExactType<WallpaperBackdrop>();
+    final url = _state.config?.wallpaper;
+    if (backdrop != null && backdrop.url == url) return child;
+    return WallpaperBackdrop(url: url, builder: (_, _) => child);
   }
 
   void _selectDestination(int index) {
@@ -1739,19 +1779,19 @@ class _AppShellState extends State<AppShell> {
     });
   }
 
-  Widget _buildContent({required bool hasArtwork}) {
+  Widget _buildContent() {
     switch (_section) {
       case ShellSection.home:
         return HomePage(
           state: _state,
-          hasShellArtwork: hasArtwork,
+          hasShellArtwork: true,
           onHeroBackdropChanged: (backdrop) {
             if (!mounted ||
                 _section != ShellSection.home ||
-                _homeHeroBackdrop == backdrop) {
+                _homeHeroBackdrop.value == backdrop) {
               return;
             }
-            setState(() => _homeHeroBackdrop = backdrop);
+            _homeHeroBackdrop.value = backdrop;
           },
           onOpenBrowse: () => setState(() {
             _section = ShellSection.browse;

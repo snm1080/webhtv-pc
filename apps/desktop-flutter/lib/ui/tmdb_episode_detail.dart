@@ -5,13 +5,18 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart'
     show LogicalKeyboardKey, Clipboard, ClipboardData;
 
+import '../core/detail_ratings.dart';
+import '../core/meta_pipeline.dart';
+import '../core/meta_source.dart';
 import '../core/tmdb_detail_model.dart';
 import '../core/tmdb_identity.dart';
 import '../core/tmdb_media.dart';
 import '../core/tmdb_config.dart';
 import '../core/tmdb_source_payload.dart';
 import 'tmdb_widgets.dart' show TmdbVideoTile;
+import '../services/detail_rating_service.dart';
 import '../services/tmdb_service.dart';
+import '../services/external_meta_service.dart';
 import '../state/detail_recommendation_state.dart';
 import 'shell_navigation.dart';
 import 'poster_image.dart';
@@ -25,6 +30,12 @@ Future<void> showTmdbEpisodeDetails(
   required TmdbEpisodeCard card,
   String sourceName = '',
   TmdbService? service,
+  ExternalMetaService? externalMeta,
+  DetailRatingService? ratingService,
+  String omdbApiKey = '',
+  String mdblistApiKey = '',
+  List<RatingSource>? ratingSourceOrder,
+  MetaFieldMode ratingMode = MetaFieldMode.aggregate,
   TmdbItem? item,
   TmdbSourcePayload? sourcePayload,
   TmdbSourcePlan? sourcePlan,
@@ -36,12 +47,19 @@ Future<void> showTmdbEpisodeDetails(
   ValueChanged<String>? onSearchTitle,
   void Function(String title, TmdbIdentity identity)? onSearchSource,
   ValueChanged<TmdbItem>? onOpenItem,
+  Future<void> Function(BuildContext context, TmdbItem item)? onOpenItemAsync,
 }) => Navigator.of(context, rootNavigator: true).push<void>(
   MaterialPageRoute<void>(
     builder: (_) => _EpisodeDetailsPage(
       card: card,
       sourceName: sourceName,
       service: service,
+      externalMeta: externalMeta,
+      ratingService: ratingService,
+      omdbApiKey: omdbApiKey,
+      mdblistApiKey: mdblistApiKey,
+      ratingSourceOrder: ratingSourceOrder,
+      ratingMode: ratingMode,
       item: item,
       sourcePayload: sourcePayload,
       sourcePlan: sourcePlan,
@@ -53,6 +71,7 @@ Future<void> showTmdbEpisodeDetails(
       onSearchTitle: onSearchTitle,
       onSearchSource: onSearchSource,
       onOpenItem: onOpenItem,
+      onOpenItemAsync: onOpenItemAsync,
     ),
   ),
 );
@@ -62,6 +81,12 @@ class _EpisodeDetailsPage extends StatefulWidget {
     required this.card,
     required this.sourceName,
     required this.service,
+    required this.externalMeta,
+    required this.ratingService,
+    required this.omdbApiKey,
+    required this.mdblistApiKey,
+    required this.ratingSourceOrder,
+    required this.ratingMode,
     required this.item,
     required this.sourcePayload,
     required this.sourcePlan,
@@ -73,11 +98,18 @@ class _EpisodeDetailsPage extends StatefulWidget {
     required this.onSearchTitle,
     required this.onSearchSource,
     required this.onOpenItem,
+    required this.onOpenItemAsync,
   });
 
   final TmdbEpisodeCard card;
   final String sourceName;
   final TmdbService? service;
+  final ExternalMetaService? externalMeta;
+  final DetailRatingService? ratingService;
+  final String omdbApiKey;
+  final String mdblistApiKey;
+  final List<RatingSource>? ratingSourceOrder;
+  final MetaFieldMode ratingMode;
   final TmdbItem? item;
   final TmdbSourcePayload? sourcePayload;
   final TmdbSourcePlan? sourcePlan;
@@ -89,6 +121,8 @@ class _EpisodeDetailsPage extends StatefulWidget {
   final ValueChanged<String>? onSearchTitle;
   final void Function(String title, TmdbIdentity identity)? onSearchSource;
   final ValueChanged<TmdbItem>? onOpenItem;
+  final Future<void> Function(BuildContext context, TmdbItem item)?
+  onOpenItemAsync;
 
   @override
   State<_EpisodeDetailsPage> createState() => _EpisodeDetailsPageState();
@@ -108,6 +142,12 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
 
   bool get _active => mounted && !_closing && !_cancel.isCancelled;
   bool get _isMovie => _item?.identity?.isMovie ?? false;
+  bool get _tmdbVideosEnabled =>
+      widget.externalMeta?.pipeline
+          .ruleOf(MetaField.videos)
+          .order
+          .contains(MetaSourceKind.tmdb) ??
+      true;
 
   @override
   void initState() {
@@ -165,10 +205,11 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
         planTmdbSource(
           source,
           required: _isMovie
-              ? {'core', 'credits', 'images', 'videos'}
+              ? {'core', 'credits', 'images', if (_tmdbVideosEnabled) 'videos'}
               : {
                   'episode:${_card.seasonNumber}:${_card.number}',
-                  'episode_videos:${_card.seasonNumber}:${_card.number}',
+                  if (_tmdbVideosEnabled)
+                    'episode_videos:${_card.seasonNumber}:${_card.number}',
                 },
           targetLanguage: widget.service?.config.language ?? '',
         );
@@ -183,12 +224,14 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
     final detail = _sourceEpisode(source);
     if (detail == null) return;
     _applyEpisode(detail);
-    _videos = TmdbVideo.listFrom(
-      detail['videos'],
-      scope: TmdbVideoScope.episode,
-      seasonNumber: _card.seasonNumber,
-      episodeNumber: _card.number,
-    );
+    _videos = _tmdbVideosEnabled
+        ? TmdbVideo.listFrom(
+            detail['videos'],
+            scope: TmdbVideoScope.episode,
+            seasonNumber: _card.seasonNumber,
+            episodeNumber: _card.number,
+          )
+        : const [];
   }
 
   void _applyMovie(Map<String, Object?> detail) {
@@ -198,7 +241,9 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
       _photos = service.photos(detail, preferLandscape: true);
       _guests = service.cast(detail);
     }
-    _videos = TmdbVideo.listFrom(detail['videos'], scope: TmdbVideoScope.movie);
+    _videos = _tmdbVideosEnabled
+        ? TmdbVideo.listFrom(detail['videos'], scope: TmdbVideoScope.movie)
+        : const [];
   }
 
   bool _acceptsConfig(TmdbConfig snapshot) {
@@ -258,7 +303,9 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
       if (item!.isMovie) {
         final source = _source;
         if (source != null) {
-          final missing = _sourcePlan!.missing;
+          final missing = _sourcePlan!.missing
+              .where((part) => _tmdbVideosEnabled || part != 'videos')
+              .toSet();
           if (missing.isEmpty) return;
           final snapshot = service.config;
           final lower = await service.sourceDetail(
@@ -395,7 +442,8 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
       }
     }
     if (!valid()) return;
-    if (missing.contains('episode_videos:$season:$number')) {
+    if (_tmdbVideosEnabled &&
+        missing.contains('episode_videos:$season:$number')) {
       try {
         final lower = await service.videos(
           item,
@@ -405,7 +453,7 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
           includeSeason: false,
           cancel: _cancel,
         );
-        if (!valid()) return;
+        if (!valid() || !_tmdbVideosEnabled) return;
         setState(
           () => _videos = TmdbVideo.mergeAndRank([
             ..._videos,
@@ -449,26 +497,36 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
           builder: (_) => TmdbPersonPage(
             service: service,
             person: person,
-            onOpenItem: (item) {
+            onOpenItemAsync: (actionContext, item) async {
+              final openWithContext = widget.onOpenItemAsync;
+              if (openWithContext != null) {
+                await openWithContext(actionContext, item);
+                return;
+              }
               if (widget.onOpenItem != null) {
                 widget.onOpenItem!(item);
                 return;
               }
               final identity = item.identity;
               if (identity == null || !navigator.mounted) return;
-              unawaited(
-                navigator.push<void>(
-                  MaterialPageRoute(
-                    builder: (_) => TmdbDetailPage(
-                      service: service,
-                      identity: identity,
-                      initialItem: item,
-                      recommendationDependencies:
-                          widget.recommendationDependencies,
-                      onSearchTitle: widget.onSearchTitle,
-                      onSearchSource: widget.onSearchSource,
-                      onOpenItem: widget.onOpenItem,
-                    ),
+              await navigator.push<void>(
+                MaterialPageRoute(
+                  builder: (_) => TmdbDetailPage(
+                    service: service,
+                    externalMeta: widget.externalMeta,
+                    identity: identity,
+                    initialItem: item,
+                    ratingService: widget.ratingService,
+                    omdbApiKey: widget.omdbApiKey,
+                    mdblistApiKey: widget.mdblistApiKey,
+                    ratingSourceOrder: widget.ratingSourceOrder,
+                    ratingMode: widget.ratingMode,
+                    recommendationDependencies:
+                        widget.recommendationDependencies,
+                    onSearchTitle: widget.onSearchTitle,
+                    onSearchSource: widget.onSearchSource,
+                    onOpenItem: widget.onOpenItem,
+                    onOpenItemAsync: widget.onOpenItemAsync,
                   ),
                 ),
               );
@@ -669,7 +727,7 @@ class _EpisodeDetailsPageState extends State<_EpisodeDetailsPage> {
                             const SizedBox(height: 8),
                             const Text('正在加载详情与媒体…'),
                           ],
-                          if (_videos.isNotEmpty) ...[
+                          if (_tmdbVideosEnabled && _videos.isNotEmpty) ...[
                             const SizedBox(height: AppSpace.lg),
                             Text('相关视频', style: theme.textTheme.titleMedium),
                             const SizedBox(height: AppSpace.sm),

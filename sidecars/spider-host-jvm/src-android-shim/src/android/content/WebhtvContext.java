@@ -58,15 +58,18 @@ public class WebhtvContext extends Context {
         return dir;
     }
 
+    /** 桌面载体的固定包名：Application/ContextWrapper 的兜底取值都以它为准，避免多处字面量漂移。 */
+    public static final String PACKAGE_NAME = "webhtv.spider.host";
+
     @Override
     public String getPackageName() {
-        return "webhtv.spider.host";
+        return PACKAGE_NAME;
     }
+
+    private final android.net.ConnectivityManager connectivity = new android.net.ConnectivityManager();
 
     @Override
     public Object getSystemService(String name) {
-        // 桌面 sidecar 没有 Android 系统服务；返回 null 而不是假对象，让依赖它的站源
-        // 在调用点失败（而不是以为拿到了可用服务）。
-        return null;
+        return CONNECTIVITY_SERVICE.equals(name) ? connectivity : null;
     }
 }

@@ -137,10 +137,14 @@ jobs:
           PRERELEASE_INPUT: ${{ inputs.prerelease }}
 
   build-windows:
-    name: Build and package (Windows x64)
+    name: Build and package (Windows x64, shard ${{ matrix.shardIndex }})
     needs: meta
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shardIndex: [0, 1, 2, 3]
 
     steps:
       - name: Checkout
@@ -260,7 +264,7 @@ jobs:
       - name: Unit tests
         working-directory: apps/desktop-flutter
         shell: pwsh
-        # Windows 全量用例在旧 30 分钟上限到期时仍在执行（run 46097490166）。
+        # 与 Desktop CI 相同使用四分片，每片保留独立超时。
         timeout-minutes: 45
         run: |
           $ErrorActionPreference = 'Stop'
@@ -306,10 +310,13 @@ jobs:
           Copy-Item -LiteralPath $litertSource -Destination (Join-Path $litertDir 'libLiteRt.dll') -Force
           Write-Host "audio_ai native：$nativeDir"
           Write-Host "libLiteRt：$litertDir"
-          flutter test
+          & ../../scripts/flutter_test_diagnostics_windows.ps1 -TotalShards 4 -ShardIndex ${{ matrix.shardIndex }}
+          if ($LASTEXITCODE -ne 0) { & ../../scripts/flutter_test_retry_load_failures.ps1 }
+          exit $LASTEXITCODE
 
       # 可选代码签名：配置了 secrets 就必须成功，不静默降级成未签名。
       - name: Configure code signing (optional)
+        if: matrix.shardIndex == 0
         id: sign
         shell: pwsh
         env:
@@ -351,6 +358,7 @@ jobs:
           }
 
       - name: Prepare release notes
+        if: matrix.shardIndex == 0
         id: notes
         shell: pwsh
         env:
@@ -380,6 +388,7 @@ jobs:
           Write-Host $body
 
       - name: Package portable zip
+        if: matrix.shardIndex == 0
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -396,6 +405,7 @@ jobs:
             -NotesFile 'build/release-notes.md'
 
       - name: Smoke test packaged client
+        if: matrix.shardIndex == 0
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -408,6 +418,7 @@ jobs:
           ./scripts/smoke_windows.ps1 -ExePath $exe.FullName -ExpectedVersion '${{ needs.meta.outputs.version }}'
 
       - name: Upload workflow artifact
+        if: matrix.shardIndex == 0
         uses: actions/upload-artifact@v4
         with:
           name: webhtv-pc-${{ needs.meta.outputs.tag }}-windows-x64
@@ -417,6 +428,7 @@ jobs:
 
       # publish 是独立 job：发布说明必须跨 job 传递，否则 publish 里没有 build/release-notes.md。
       - name: Upload release notes
+        if: matrix.shardIndex == 0
         uses: actions/upload-artifact@v4
         with:
           name: webhtv-pc-${{ needs.meta.outputs.tag }}-release-notes
@@ -425,9 +437,14 @@ jobs:
           retention-days: 30
 
   build-linux:
-    name: Build and package (Linux x64)
+    name: Build and package (Linux x64, shard ${{ matrix.shardIndex }})
     needs: meta
     runs-on: ubuntu-22.04
+    # Run 51100539094 超过 45 分钟；两片都通过后 publish 才能发布。
+    strategy:
+      fail-fast: false
+      matrix:
+        shardIndex: [0, 1]
     defaults:
       run:
         shell: bash
@@ -445,7 +462,7 @@ jobs:
             -o Acquire::https::Timeout=30 update --error-on=any
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 \
             -o Acquire::https::Timeout=30 install --no-install-recommends -y clang cmake ninja-build pkg-config \
-            libgtk-3-dev libmpv-dev libnotify-dev liblzma-dev libstdc++-12-dev \
+            libgtk-3-dev libmpv-dev libnotify-dev liblzma-dev libstdc++-12-dev libsecret-1-dev \
             xvfb xauth x11-utils dpkg-dev fonts-noto-cjk
       # Linux 端只有下载缓存值得存：prepare_python_runtime_linux.py 先校验已存在的
       # runtime/python，然后**重新装配**并覆盖它（_publish_bundle），所以缓存输出目录
@@ -483,6 +500,11 @@ jobs:
           python-version: '3.12'
       - name: Install workflow test dependencies
         run: python3 -m pip install PyYAML==6.0.2
+      - name: Build and verify JVM sidecar (Java 17 target)
+        run: |-
+          bash sidecars/spider-host-jvm/build.sh
+          bash scripts/test_jvm_wasm.sh
+          bash scripts/test_jvm_reentrant_init.sh
       - name: Verify tracked JVM jars
         run: |-
           test -s sidecars/spider-host-jvm/host.jar
@@ -490,6 +512,7 @@ jobs:
           jar tf sidecars/spider-host-jvm/host.jar > "$RUNNER_TEMP/jvm-jar-contents.txt"
           test -n "$(git ls-files 'sidecars/spider-host-jvm/lib/*.jar')"
       - name: Install verified appimagetool
+        if: matrix.shardIndex == 0
         run: |-
           set -euo pipefail
           url='https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage'
@@ -500,6 +523,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 "$file" --version
           printf 'APPIMAGETOOL=%s\n' "$file" >> "$GITHUB_ENV"
       - name: Prepare Linux release notes
+        if: matrix.shardIndex == 0
         run: |-
           python3 - <<'PY'
           import os
@@ -525,6 +549,7 @@ jobs:
         run: flutter pub get
         working-directory: apps/desktop-flutter
       - name: Static analysis
+        if: matrix.shardIndex == 0
         run: dart analyze --fatal-infos
         working-directory: apps/desktop-flutter
       - name: Prepare verified offline Linux Python runtime
@@ -540,13 +565,17 @@ jobs:
           APP_VERSION: ${{ needs.meta.outputs.version }}
           APP_TAG: ${{ needs.meta.outputs.tag }}
       - name: Unit tests
-        run: xvfb-run -a flutter test
+        run: xvfb-run -a flutter test --total-shards="$SHARD_COUNT" --shard-index="$SHARD_INDEX"
         working-directory: apps/desktop-flutter
-        timeout-minutes: 30
+        timeout-minutes: 45
         env:
+          SHARD_COUNT: ${{ strategy.job-total }}
+          SHARD_INDEX: ${{ matrix.shardIndex }}
           GDK_BACKEND: x11
           LIBGL_ALWAYS_SOFTWARE: '1'
+      # 原生集成、打包和上传只执行一次，避免同名产物冲突。
       - name: Linux bundled Python native integration
+        if: matrix.shardIndex == 0
         run: xvfb-run -a flutter test test/linux_bundled_python_integration_test.dart
         working-directory: apps/desktop-flutter
         timeout-minutes: 30
@@ -555,12 +584,16 @@ jobs:
           GDK_BACKEND: x11
           LIBGL_ALWAYS_SOFTWARE: '1'
       - name: Install contract validation dependencies
+        if: matrix.shardIndex == 0
         run: python3 -m pip install jsonschema==4.23.0
       - name: Packaging and workflow contract tests
+        if: matrix.shardIndex == 0
         run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Validate protocol and ABI contracts
+        if: matrix.shardIndex == 0
         run: python3 scripts/validate_contracts.py
       - name: Package AppImage and deb
+        if: matrix.shardIndex == 0
         run: |-
           python3 scripts/package_linux.py \
             --build-dir apps/desktop-flutter/build/linux/x64/release/bundle \
@@ -578,9 +611,11 @@ jobs:
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
           APPIMAGE_EXTRACT_AND_RUN: '1'
       - name: Verify package checksums
+        if: matrix.shardIndex == 0
         run: sha256sum --check SHA256SUMS.txt
         working-directory: dist/linux
       - name: Smoke test both Linux packages
+        if: matrix.shardIndex == 0
         run: |-
           set -euo pipefail
           smoke_dir="$(mktemp -d "$RUNNER_TEMP/webhtv-linux-smoke.XXXXXX")"
@@ -617,7 +652,10 @@ jobs:
           for payload in payloads:
               for relative in ('webhtv_pc', 'lib', 'data', 'runtime/node/node',
                                'sidecars/spider-host-python/host.py', 'sidecars/spider-host-js/host.js',
-                               'sidecars/spider-host-jvm/host.jar'):
+                               'sidecars/spider-host-jvm/host.jar',
+                               'sidecars/spider-host-jvm/lib/chicory-runtime-android.jar',
+                               'sidecars/spider-host-jvm/lib/LICENSE-Chicory.txt',
+                               'sidecars/spider-host-jvm/lib/LICENSE-FongMi.txt'):
                   if not (payload / relative).exists():
                       raise SystemExit(f'Missing packaged runtime: {payload / relative}')
               subprocess.run([str(payload / 'runtime/node/node'), '--version'], check=True)
@@ -634,9 +672,9 @@ jobs:
                   if key.startswith('PYTHON') or key in ('LD_LIBRARY_PATH', 'LD_PRELOAD'):
                       env.pop(key)
               probe = subprocess.run([str(executable), '-I', '-B', '-c',
-                  "import sys,json,requests,Crypto,lxml.etree,bs4; "
+                  "import sys,json,requests,Crypto,lxml.etree,bs4,cryptography,numpy,pywasm; "
                   "print(json.dumps({'version':sys.version.split()[0], 'prefix':sys.prefix, "
-                  "'modules':[m.__file__ for m in (requests,Crypto,lxml.etree,bs4)]}))"],
+                  "'modules':[m.__file__ for m in (requests,Crypto,lxml.etree,bs4,cryptography,numpy,pywasm)]}))"],
                   cwd=isolated, env=env, capture_output=True, text=True, timeout=30, check=True)
               result = json.loads(probe.stdout)
               if result['version'] != '3.14.10' or not Path(result['prefix']).resolve().is_relative_to(isolated.resolve()):
@@ -775,6 +813,7 @@ jobs:
           APP_VERSION: ${{ needs.meta.outputs.version }}
           APP_CHANNEL: ${{ needs.meta.outputs.channel }}
       - name: Upload Linux workflow artifact
+        if: matrix.shardIndex == 0
         uses: actions/upload-artifact@v4
         with:
           # 名字必须与 publish 的 Download Linux assets 一字不差：

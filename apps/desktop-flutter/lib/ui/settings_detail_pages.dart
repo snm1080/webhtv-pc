@@ -6,12 +6,14 @@ library;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/anime4k.dart';
 import '../core/doh.dart';
 import '../core/doh_settings.dart';
 import '../core/live_site_keywords.dart';
 import '../core/outbound_proxy.dart';
 import '../core/player_options.dart';
 import '../core/site_group_rules.dart';
+import '../core/voice_enhancement.dart';
 import '../services/app_paths.dart';
 import '../state/app_state.dart';
 import 'glass_dialog.dart';
@@ -73,9 +75,9 @@ class PlaybackOptionsPage extends StatelessWidget {
                       subtitle: Text(
                         mpvCore
                             ? 'MPV 内置解码，音频直通与多轨字幕由它负责；'
-                                  '改动在重新打开播放器后生效，不会打断当前播放。'
+                                  '此处设置后续播放的默认核心，不打断当前播放；也可在播放器内立即切换。'
                             : 'MDK 走系统解码，失败时回退软件解码；'
-                                  '改动在重新打开播放器后生效，不会打断当前播放。'
+                                  '此处设置后续播放的默认核心，不打断当前播放；也可在播放器内立即切换。'
                                   '下面的「仅 MPV」选项在 MDK 下置灰，取值保留。',
                       ),
                       trailing: SettingsDropdown<PlayerCore>(
@@ -241,6 +243,70 @@ class PlaybackOptionsPage extends StatelessWidget {
                           : null,
                     ),
                     ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      enabled: mpvCore,
+                      title: Text(_mpvOnly('人声增强', mpvCore)),
+                      subtitle: const Text(
+                        '以均衡器增强对白频段，不是 AI 人声分离。可与音量归一同时使用；'
+                        '开启音频直通后不生效。设置于下次播放生效，播放器菜单可即时切换。',
+                      ),
+                      trailing: SettingsDropdown<VoiceEnhancementPreset>(
+                        key: const ValueKey(
+                          'settings-player-voice-enhancement',
+                        ),
+                        value: state.playerOptions.voiceEnhancement,
+                        underline: const SizedBox.shrink(),
+                        items: [
+                          for (final preset in VoiceEnhancementPreset.values)
+                            DropdownMenuItem(
+                              value: preset,
+                              child: Text(preset.label),
+                            ),
+                        ],
+                        onChanged: mpvCore
+                            ? (preset) async {
+                                if (preset == null) return;
+                                await state.setPlayerOptions(
+                                  state.playerOptions.copyWith(
+                                    voiceEnhancement: preset,
+                                  ),
+                                );
+                              }
+                            : null,
+                      ),
+                    ),
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      enabled: mpvCore,
+                      title: Text(_mpvOnly('Anime4K 实时超分', mpvCore)),
+                      subtitle: const Text(
+                        '实时处理会增加 GPU 负载，卡顿时可降低档位或关闭；'
+                        '着色器不可用时回退普通画面。设置于下次播放生效，播放器菜单可即时切换。',
+                      ),
+                      trailing: SettingsDropdown<Anime4kPreset>(
+                        key: const ValueKey('settings-player-anime4k'),
+                        value: state.playerOptions.anime4k,
+                        underline: const SizedBox.shrink(),
+                        items: [
+                          for (final preset in Anime4kPreset.values)
+                            DropdownMenuItem(
+                              value: preset,
+                              child: Text(preset.label),
+                            ),
+                        ],
+                        onChanged: mpvCore
+                            ? (preset) async {
+                                if (preset == null) return;
+                                await state.setPlayerOptions(
+                                  state.playerOptions.copyWith(anime4k: preset),
+                                );
+                              }
+                            : null,
+                      ),
+                    ),
+                    ListTile(
                       key: const ValueKey('settings-player-skip-open'),
                       dense: true,
                       contentPadding: EdgeInsets.zero,
@@ -335,7 +401,9 @@ class PlaybackOptionsPage extends StatelessWidget {
                         ? (mode) async {
                             if (mode == null) return;
                             await state.setPlayerOptions(
-                              state.playerOptions.copyWith(hdrPeakCompute: mode),
+                              state.playerOptions.copyWith(
+                                hdrPeakCompute: mode,
+                              ),
                             );
                           }
                         : null,

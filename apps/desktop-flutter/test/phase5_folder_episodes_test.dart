@@ -9,17 +9,37 @@ import 'package:http/testing.dart';
 import 'package:webhtv_pc/core/app_error.dart';
 import 'package:webhtv_pc/core/history_view.dart';
 import 'package:webhtv_pc/core/protocol.dart';
+import 'package:webhtv_pc/core/tmdb_config.dart';
+import 'package:webhtv_pc/core/tmdb_identity.dart';
 import 'package:webhtv_pc/services/app_paths.dart';
 import 'package:webhtv_pc/services/site_service.dart';
+import 'package:webhtv_pc/services/tmdb_service.dart';
 import 'package:webhtv_pc/state/app_state.dart';
 import 'package:webhtv_pc/ui/browse_pages.dart';
 import 'package:webhtv_pc/ui/player_page.dart';
+import 'package:webhtv_pc/ui/recommendation_detail_route.dart';
+import 'package:webhtv_pc/ui/tmdb_detail_view.dart';
 
 import 'support/detail_test_seams.dart';
 import 'support/player_page_harness.dart';
 
+const _tmdbConfig = TmdbConfig(
+  apiBase: 'https://fixture.invalid/3',
+  apiKey: 'fixture-key',
+  disabledSites: [],
+);
+
 class _FolderState extends AppState {
-  _FolderState({required super.paths, required super.log, super.httpClient});
+  _FolderState({
+    required super.paths,
+    required super.log,
+    super.httpClient,
+    super.tmdbService,
+  });
+  bool scrape = false;
+  @override
+  TmdbConfig get tmdbConfig => scrape ? _tmdbConfig : super.tmdbConfig;
+
   bool instantPlayback = false;
 
   @override
@@ -60,10 +80,17 @@ void main() {
   final calls = <Uri>[];
   final failures = <String>{};
   Completer<http.Response>? delayed;
+  Completer<http.Response>? secondDelayed;
   Completer<http.Response>? heldPlay;
+  Completer<void>? heldSeason;
+  Completer<void>? heldSearch;
   var delayedResource = 'baidu';
+  var secondDelayedResource = '';
   var sharedEntryUrl = false;
   var sameEpisodeNames = false;
+  var includeSpecials = false;
+  var useS01Names = false;
+  var seasonRequests = 0;
   const sharedTarget = 'http://127.0.0.1:1/shared';
   final parent = Vod(
     vodId: 'atvp_detail:series',
@@ -79,8 +106,13 @@ void main() {
         'vod_tag': 'file',
         // 真实网关里多个资源都可能返回同一个 flag，显示时要区分，播放时要原样发送。
         'vod_play_from': '丫仙女',
-        'vod_play_url':
-            '${sameEpisodeNames ? '第1集' : '${resource}01'}\$${sharedEntryUrl ? sharedTarget : '$resource@1'}#${resource}02\$$resource@2',
+        'vod_play_url': state.scrape
+            ? resource == 'quark'
+                  ? (useS01Names ? 'S01E02\$$resource@2' : '第2集\$$resource@2')
+                  : (useS01Names
+                        ? 'S01E01\$$resource@1#S01E03\$$resource@3'
+                        : '第1集\$$resource@1#第3集\$$resource@3')
+            : '${sameEpisodeNames ? '第1集' : '${resource}01'}\$${sharedEntryUrl ? sharedTarget : '$resource@1'}#${resource}02\$$resource@2',
       },
     ],
   };
@@ -92,12 +124,19 @@ void main() {
 
   setUp(() async {
     calls.clear();
+    seasonRequests = 0;
     failures.clear();
     delayed = null;
+    secondDelayed = null;
     heldPlay = null;
+    heldSeason = null;
+    heldSearch = null;
     delayedResource = 'baidu';
+    secondDelayedResource = '';
     sharedEntryUrl = false;
     sameEpisodeNames = false;
+    includeSpecials = false;
+    useS01Names = false;
     temp = Directory.systemTemp.createTempSync('webhtv-folder-lines');
     final client = MockClient((request) async {
       calls.add(request.url);
@@ -106,10 +145,25 @@ void main() {
         if (q['play'] == 'held-first' && heldPlay != null) return heldPlay!.future;
         return response({'code': -1, 'msg': '已捕获播放目标'});
       }
+      if (q.containsKey('wd')) {
+        if (heldSearch != null) await heldSearch!.future;
+        return response({
+          'list': [
+            {
+              'vod_id': parent.vodId,
+              'vod_name': parent.vodName,
+              'vod_tag': 'folder',
+            },
+          ],
+        });
+      }
       if (q.containsKey('ids')) {
         final resource = Uri.parse(q['ids']!).pathSegments.last;
         if (resource == delayedResource && delayed != null) {
           return delayed!.future;
+        }
+        if (resource == secondDelayedResource && secondDelayed != null) {
+          return secondDelayed!.future;
         }
         if (failures.contains(resource)) {
           return response({'code': -1, 'msg': '资源暂时不可用'});
@@ -141,6 +195,56 @@ void main() {
       ),
       log: MemoryOnlyLogService(),
       httpClient: client,
+      tmdbService: TmdbService(
+        config: () => _tmdbConfig,
+        client: MockClient((request) async {
+          final path = request.url.path;
+          final data = {
+            'id': 42,
+            'name': parent.vodName,
+            'media_type': 'tv',
+            'seasons': [
+              if (includeSpecials) {'season_number': 0, 'episode_count': 1},
+              {'season_number': 1, 'episode_count': 3},
+            ],
+          };
+          if (path.contains('/search/')) return response({'results': [data]});
+          if (path.endsWith('/tv/42')) return response(data);
+          if (path.endsWith('/season/0')) {
+            return response({
+              'id': 40,
+              'season_number': 0,
+              'episodes': [
+                {
+                  'id': 500,
+                  'episode_number': 1,
+                  'season_number': 0,
+                  'name': '特别篇1',
+                  'overview': '特别篇简介',
+                },
+              ],
+            });
+          }
+          if (path.endsWith('/season/1')) {
+            seasonRequests++;
+            if (heldSeason != null) await heldSeason!.future;
+            return response({
+              'id': 43,
+              'season_number': 1,
+              'episodes': [
+                for (var i = 1; i <= 3; i++) {
+                  'id': 50 + i,
+                  'episode_number': i,
+                  'season_number': 1,
+                  'name': '刮削$i',
+                  'overview': '简介$i',
+                },
+              ],
+            });
+          }
+          return response({'results': []});
+        }),
+      ),
     );
     await bootstrapWithoutExternalMeta(state);
     await state.importConfig(
@@ -202,6 +306,331 @@ void main() {
     );
     expect(play.queryParameters['play'], 'uc@2');
     expect(play.queryParameters['flag'], '丫仙女');
+  });
+
+  TmdbEpisodeStrip strip(WidgetTester tester) =>
+      tester.widget<TmdbEpisodeStrip>(find.byType(TmdbEpisodeStrip));
+
+  Future<void> showScraped(WidgetTester tester, Vod vod) async {
+    state.scrape = true;
+    tester.view.physicalSize = const Size(1400, 2000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MaterialApp(home: DetailPage(state: state, vod: vod)));
+    await tester.pump();
+    await tester.pump();
+    if (find.byType(Scrollable).evaluate().isNotEmpty) {
+      await tester.drag(find.byType(Scrollable).first, const Offset(0, -1200));
+    }
+    await tester.pump(const Duration(milliseconds: 200));
+  }
+
+  testWidgets('渐进刮削：首条线路未返回前只读预览，到达后只显示真实集号', (tester) async {
+    final gate = delayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete(response(detail('baidu')));
+    });
+    await showScraped(
+      tester,
+      Vod(
+        vodId: parent.vodId,
+        vodName: parent.vodName,
+        vodTag: parent.vodTag,
+        extra: const {'media_type': 'tv', 'tmdb_id': 42},
+      ),
+    );
+    expect(state.detailPhase, LoadPhase.loading);
+    expect(state.tmdb.episodesBySeason[1], hasLength(3));
+    expect(find.byType(TmdbEpisodeStrip), findsOneWidget);
+    expect(strip(tester).onTap, isNull);
+    expect(strip(tester).onLongPress, isNull);
+    expect(strip(tester).actionLabel, isEmpty);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(find.byKey(const ValueKey('detail-hero-play')), findsNothing);
+    expect(find.byKey(const ValueKey('detail-no-line-empty')), findsNothing);
+    delayed = null;
+    gate.complete(response(detail('baidu')));
+    await tester.pumpAndSettle();
+    expect(strip(tester).onTap, isNotNull);
+    expect(strip(tester).cards.map((card) => card.number), [1, 3]);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(seasonRequests, 1);
+  });
+
+  testWidgets('渐进刮削：普通目录不等慢线路，缺第 2 集不串标题和播放目标', (tester) async {
+    delayedResource = 'quark';
+    final gate = delayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete(response(detail('quark')));
+    });
+    await showScraped(tester, parent);
+    expect(state.detailLinesLoading, isTrue);
+    expect(state.tmdb.hasMatch, isTrue);
+    final early = strip(tester);
+    expect(early.cards.map((card) => card.number), [1, 3]);
+    expect(early.cards.last.title, contains('刮削3'));
+    expect(early.cards.last.overview, '简介3');
+    expect(seasonRequests, 1);
+    early.onTap!(1, early.cards.last);
+    await tester.pump();
+    gate.complete(response(detail('quark')));
+    await tester.pumpAndSettle();
+    expect(calls.map((url) => url.queryParameters['play']), contains('baidu@3'));
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(seasonRequests, 1);
+  });
+
+  testWidgets('渐进刮削：分集请求未完成时切线，迟到线路不抢回选择或重复刮削', (tester) async {
+    delayedResource = 'uc';
+    final last = delayed = Completer<http.Response>();
+    final season = heldSeason = Completer<void>();
+    addTearDown(() {
+      if (!season.isCompleted) season.complete();
+      if (!last.isCompleted) last.complete(response(detail('uc')));
+    });
+    await showScraped(tester, parent);
+    expect(state.detailLinesLoading, isTrue);
+    expect(seasonRequests, 1);
+    expect(strip(tester).cards.map((card) => card.number), [1, 3]);
+    await tester.tap(find.textContaining('quark（1 集）'));
+    await tester.pump();
+    expect(strip(tester).cards.single.number, 2);
+    season.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(state.detailLinesLoading, isTrue);
+    expect(strip(tester).cards.single.title, contains('刮削2'));
+    last.complete(response(detail('uc')));
+    await tester.pumpAndSettle();
+    expect(state.detailLinesLoading, isFalse);
+    expect(strip(tester).cards.single.title, contains('刮削2'));
+    expect(seasonRequests, 1);
+  });
+
+  testWidgets('渐进刮削：推荐入口命中桥接目录后，首条线路到达不回退成季度待定与无刮削状态', (tester) async {
+    state.scrape = true;
+    includeSpecials = true;
+    useS01Names = true;
+    final searchGate = heldSearch = Completer<void>();
+    delayedResource = 'baidu';
+    final firstLine = delayed = Completer<http.Response>();
+    secondDelayedResource = 'quark';
+    final secondLine = secondDelayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!searchGate.isCompleted) searchGate.complete();
+      if (!firstLine.isCompleted) firstLine.complete(response(detail('baidu')));
+      if (!secondLine.isCompleted) secondLine.complete(response(detail('quark')));
+    });
+    tester.view.physicalSize = const Size(1400, 2000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => openRecommendationDetail(
+                context,
+                state,
+                TmdbItem(
+                  tmdbId: 42,
+                  mediaType: TmdbMediaType.tv,
+                  title: parent.vodName,
+                ),
+                site: state.selectedSite,
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    // 站源搜索命中桥接目录，此时首条分享链尚未返回，页面先用 TMDB 元数据预览刮削卡片。
+    searchGate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, -1200));
+    await tester.pump();
+    // 第一阶段：预览期已经显示刮削卡片。
+    expect(strip(tester).cards.any((card) => card.title.contains('刮削3')), isTrue);
+
+    final regressions = <String>[];
+    void recordSnapshot() {
+      final current = state.detailResult?.list.firstOrNull;
+      final hasLines = current != null && state.playLinesOf(current).isNotEmpty;
+      if (hasLines && (state.tmdb.selectedSeason < 0 || state.tmdb.episodes.isEmpty)) {
+        regressions.add('season=${state.tmdb.selectedSeason},episodes=${state.tmdb.episodes.length},loading=${state.detailLinesLoading}');
+      }
+    }
+    state.addListener(recordSnapshot);
+    state.tmdb.addListener(recordSnapshot);
+    addTearDown(() {
+      state.removeListener(recordSnapshot);
+      state.tmdb.removeListener(recordSnapshot);
+    });
+
+    // 第二阶段：第一条线路返回，第二条线路仍在加载。
+    firstLine.complete(response(detail('baidu')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(state.detailLinesLoading, isTrue);
+    expect(find.textContaining('季度待定'), findsNothing);
+    expect(strip(tester).cards.map((card) => card.number), [1, 3]);
+    expect(strip(tester).cards.first.title, contains('刮削1'));
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+
+    // 第三阶段：剩余线路加载完成，期间也不能回退到无刮削或季度待定。
+    secondLine.complete(response(detail('quark')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(state.detailLinesLoading, isFalse);
+    expect(find.textContaining('季度待定'), findsNothing);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(regressions, isEmpty, reason: '有线路后出现无刮削/季度待定中间态: $regressions');
+  });
+
+  testWidgets('渐进刮削：预览切到首条线路及全量线路完成时都不出现无刮削闪烁帧', (tester) async {
+    includeSpecials = true;
+    useS01Names = true;
+    delayedResource = 'baidu';
+    final firstLine = delayed = Completer<http.Response>();
+    secondDelayedResource = 'quark';
+    final secondLine = secondDelayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!firstLine.isCompleted) firstLine.complete(response(detail('baidu')));
+      if (!secondLine.isCompleted) secondLine.complete(response(detail('quark')));
+    });
+    await showScraped(
+      tester,
+      Vod(
+        vodId: parent.vodId,
+        vodName: parent.vodName,
+        vodTag: parent.vodTag,
+        extra: const {'media_type': 'tv', 'tmdb_id': 42},
+      ),
+    );
+    expect(state.detailPhase, LoadPhase.loading);
+    expect(strip(tester).cards.any((card) => card.title.contains('刮削3')), isTrue);
+
+    final regressions = <String>[];
+    void recordSnapshot() {
+      final current = state.detailResult?.list.firstOrNull;
+      final hasLines = current != null && state.playLinesOf(current).isNotEmpty;
+      if (hasLines && (state.tmdb.selectedSeason < 0 || state.tmdb.episodes.isEmpty)) {
+        regressions.add('season=${state.tmdb.selectedSeason},episodes=${state.tmdb.episodes.length},loading=${state.detailLinesLoading}');
+      }
+    }
+    state.addListener(recordSnapshot);
+    state.tmdb.addListener(recordSnapshot);
+    addTearDown(() {
+      state.removeListener(recordSnapshot);
+      state.tmdb.removeListener(recordSnapshot);
+    });
+
+    firstLine.complete(response(detail('baidu')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(state.detailLinesLoading, isTrue);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+
+    secondLine.complete(response(detail('quark')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(state.detailLinesLoading, isFalse);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(regressions, isEmpty, reason: '过渡帧出现无刮削/季度待定: $regressions');
+  });
+
+  testWidgets('渐进刮削：普通目录首条已刮削后，剩余线路完成时不再把卡片清空重刮', (tester) async {
+    includeSpecials = true;
+    useS01Names = true;
+    delayedResource = 'quark';
+    final secondLine = delayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!secondLine.isCompleted) secondLine.complete(response(detail('quark')));
+    });
+    await showScraped(tester, parent);
+    expect(state.detailLinesLoading, isTrue);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+
+    final regressions = <String>[];
+    void recordSnapshot() {
+      if (state.tmdb.selectedSeason < 0 || state.tmdb.episodes.isEmpty) {
+        regressions.add('season=${state.tmdb.selectedSeason},episodes=${state.tmdb.episodes.length},loading=${state.detailLinesLoading}');
+      }
+    }
+    state.addListener(recordSnapshot);
+    state.tmdb.addListener(recordSnapshot);
+    addTearDown(() {
+      state.removeListener(recordSnapshot);
+      state.tmdb.removeListener(recordSnapshot);
+    });
+
+    secondLine.complete(response(detail('quark')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(state.detailLinesLoading, isFalse);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(regressions, isEmpty, reason: '全量线路完成时清空了已刮削状态: $regressions');
+  });
+
+  testWidgets('渐进刮削：普通非目录站源预览显示后，详情返回时不回退到无刮削状态', (tester) async {
+    includeSpecials = true;
+    useS01Names = true;
+    delayedResource = 'plain-1';
+    Map<String, Object?> plainDetail() => {
+      'list': [
+        {
+          'vod_id': 'plain-1',
+          'vod_name': parent.vodName,
+          'vod_play_from': 'baidu',
+          'vod_play_url': r'S01E01$baidu@1#S01E03$baidu@3',
+        },
+      ],
+    };
+    final detailGate = delayed = Completer<http.Response>();
+    addTearDown(() {
+      if (!detailGate.isCompleted) {
+        detailGate.complete(response(plainDetail()));
+      }
+    });
+    final plainVod = Vod(
+      vodId: 'plain-1',
+      vodName: parent.vodName,
+      extra: const {'media_type': 'tv', 'tmdb_id': 42},
+    );
+    await showScraped(tester, plainVod);
+    expect(state.detailPhase, LoadPhase.loading);
+    expect(strip(tester).cards.any((card) => card.title.contains('刮削3')), isTrue);
+
+    final regressions = <String>[];
+    void recordSnapshot() {
+      final current = state.detailResult?.list.firstOrNull;
+      final hasLines = current != null && state.playLinesOf(current).isNotEmpty;
+      if (hasLines && (state.tmdb.selectedSeason < 0 || state.tmdb.episodes.isEmpty)) {
+        regressions.add('season=${state.tmdb.selectedSeason},episodes=${state.tmdb.episodes.length}');
+      }
+    }
+    state.addListener(recordSnapshot);
+    state.tmdb.addListener(recordSnapshot);
+    addTearDown(() {
+      state.removeListener(recordSnapshot);
+      state.tmdb.removeListener(recordSnapshot);
+    });
+
+    detailGate.complete(response(plainDetail()));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(state.detailPhase, LoadPhase.ready);
+    expect(find.textContaining('季度待定'), findsNothing);
+    expect(strip(tester).cards.map((card) => card.number), [1, 3]);
+    expect(strip(tester).cards.last.title, contains('刮削3'));
+    expect(regressions, isEmpty, reason: '普通站源详情返回时回退到无刮削: $regressions');
   });
 
   testWidgets('桥接详情不等慢线路就可以看到已加载剧集', (tester) async {

@@ -13,12 +13,16 @@ library;
 
 import 'dart:async';
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../core/hot_rank_layout.dart';
 import '../core/protocol.dart';
 import '../core/search_result_filter.dart';
+import '../core/search_result_aggregator.dart';
 import '../state/search_state.dart';
+import 'aggregate_search_source_dialog.dart';
 import 'poster_image.dart';
 import 'common.dart';
 import 'shell_dock_insets.dart';
@@ -54,11 +58,36 @@ class PosterCard extends StatelessWidget {
     this.posterKey,
     this.highlighted = false,
     this.overlay,
+    this.folder = false,
     this.posterHeight = HotRankMetrics.posterIdealHeight,
     this.titleMaxLines = 2,
   });
 
   static const double _width = HotRankMetrics.posterWidth;
+
+  /// Reserve measured line boxes, including non-linear system text scaling.
+  static double captionExtent(BuildContext context, {int titleLines = 2}) {
+    final base = DefaultTextStyle.of(context).style;
+    double measure(TextStyle style, int lines) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: List.filled(lines, '国Mg').join('\n'),
+          style: style,
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    return math.max(
+      HotRankMetrics.captionIdeal,
+      measure(base, titleLines) +
+          measure(base.merge(Theme.of(context).textTheme.bodySmall), 1),
+    );
+  }
 
   final String title;
   final VoidCallback onTap;
@@ -79,6 +108,8 @@ class PosterCard extends StatelessWidget {
 
   /// 叠在海报上的角标层（需要 `Positioned` 的子节点，父级是一个 `Stack`）。
   final Widget? overlay;
+
+  final bool folder;
 
   /// 海报高度；默认 190（搜索结果墙与换源浮层都用默认值）。
   ///
@@ -108,7 +139,10 @@ class PosterCard extends StatelessWidget {
       // 卡片总高**固定**（用户 2026-10-14：「自动基于高宽计算… 刚好铺满」）：
       // 热门网格按 `mainAxisExtent` 恰好铺满，行高必须可预测；结果区（`Wrap`）
       // 里的卡片也因此各行列对齐，不再因有无副标题而高低不齐。
-      height: HotRankMetrics.cardHeight,
+      height:
+          posterHeight +
+          HotRankMetrics.posterGap +
+          captionExtent(context, titleLines: math.max(1, titleMaxLines)),
       child: InkWell(
         onTap: onTap,
         borderRadius: AppRadius.mdAll,
@@ -120,15 +154,43 @@ class PosterCard extends StatelessWidget {
               borderRadius: AppRadius.mdAll,
               child: Stack(
                 children: [
-                  PosterImage(
-                    url: url,
-                    width: _width,
-                    height: posterHeight,
-                    // 限解码尺寸：榜单封面的原始分辨率从 150×200 到 770×1080
-                    // 都有（最大那张 PNG 1.6MB）。按 2 倍屏解码已经够清晰，
-                    // 再大只是白吃内存与解码时间。
-                    cacheWidth: (_width * 2).round(),
-                  ),
+                  if (folder && url == null)
+                    SizedBox(
+                      width: _width,
+                      height: posterHeight,
+                      child: ColoredBox(
+                        color: scheme.surfaceContainerHighest,
+                        child: Center(
+                          child: Icon(
+                            Icons.folder_rounded,
+                            size: 52,
+                            color: scheme.primary,
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    PosterImage(
+                      url: url,
+                      width: _width,
+                      height: posterHeight,
+                      // 限解码尺寸：榜单封面的原始分辨率从 150×200 到 770×1080
+                      // 都有（最大那张 PNG 1.6MB）。按 2 倍屏解码已经够清晰，
+                      // 再大只是白吃内存与解码时间。
+                      cacheWidth: (_width * 2).round(),
+                      placeholder: folder
+                          ? ColoredBox(
+                              color: scheme.surfaceContainerHighest,
+                              child: Center(
+                                child: Icon(
+                                  Icons.folder_rounded,
+                                  size: 52,
+                                  color: scheme.primary,
+                                ),
+                              ),
+                            )
+                          : null,
+                    ),
                   if (highlighted)
                     Positioned.fill(
                       child: IgnorePointer(
@@ -139,6 +201,12 @@ class PosterCard extends StatelessWidget {
                           ),
                         ),
                       ),
+                    ),
+                  if (folder)
+                    const Positioned(
+                      left: 6,
+                      top: 6,
+                      child: _CornerBadge(text: '目录'),
                     ),
                   if (rank != null)
                     Positioned(
@@ -156,34 +224,26 @@ class PosterCard extends StatelessWidget {
                 ],
               ),
             ),
-            // 文字区吃掉剩余高度；放大字号时**只缩不放**，避免固定高的卡片溢出。
-            // `titleMaxLines <= 0` 时整块文字都不画：格子被压到连一行标题都
-            // 放不下时，画出来只会被裁掉半个字（热门网格的极矮窗口）。
-            if (titleMaxLines > 0) ...[
-              const SizedBox(height: AppSpace.xs),
-              Expanded(
-                child: MediaQuery.withClampedTextScaling(
-                  maxScaleFactor: 1.0,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: titleMaxLines,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (subtitle != null)
-                        Text(
-                          subtitle!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        ),
-                    ],
+            const SizedBox(height: AppSpace.xs),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: math.max(1, titleMaxLines),
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
+                  if (subtitle != null)
+                    Text(
+                      subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                ],
               ),
-            ],
+            ),
           ],
         ),
       ),
@@ -265,11 +325,17 @@ class SearchResultView extends StatefulWidget {
     this.subtitleOf,
     this.overlayOf,
     this.isSelected,
+    this.extraItemsOf,
+    this.onOpenFolder,
+    this.showBulkSelection = false,
+    this.onToggleVisibleSelection,
     this.onLoadMore,
     this.onSimilarityChanged,
     this.initialSimilarity = 0,
     this.showSimilarity = true,
     this.showSummary = true,
+    this.mergeResults = false,
+    this.onMergeChanged,
     this.emptyState,
     this.contentPadding,
     this.underlapViewportBottom,
@@ -307,6 +373,21 @@ class SearchResultView extends StatefulWidget {
   /// 换源浮层：选中态（海报描边）。
   final bool Function(String siteKey, Vod vod)? isSelected;
 
+  /// Items discovered by opening a directory. Hosts retain these alongside
+  /// their regular search entries so selection survives live result updates.
+  final List<Vod> Function(String siteKey)? extraItemsOf;
+
+  /// Opens a real server-side directory; bridge share folders keep their
+  /// existing playback/detail route instead.
+  final Future<void> Function(String siteKey, Vod folder)? onOpenFolder;
+
+  /// Opt-in flag to show the select/clear toggle for visible results.
+  final bool showBulkSelection;
+
+  /// Callback for selecting or clearing exactly the visible results.
+  final void Function(List<(String, Vod)> candidates, bool select)?
+  onToggleVisibleSelection;
+
   /// 翻页动作；null = 不分页（浮层）。
   final Future<bool> Function(String siteKey)? onLoadMore;
 
@@ -318,6 +399,10 @@ class SearchResultView extends StatefulWidget {
   final bool showSimilarity;
 
   final bool showSummary;
+
+  /// Opt-in only for search; source-swap keeps its original selection semantics.
+  final bool mergeResults;
+  final Future<void> Function(bool value)? onMergeChanged;
 
   /// 没有可见结果时的空态（浮层要区分「这个分组没有结果」与「没有找到其它来源」）。
   final Widget? emptyState;
@@ -334,6 +419,19 @@ class _SearchResultViewState extends State<SearchResultView> {
   bool _autoPaging = false;
   final ScrollController _resultScroll = ScrollController();
   final ScrollController _groupScroll = ScrollController();
+  ValueNotifier<List<AggregateSearchSource>>? _sourceChoices;
+  AggregateSearchSource? _sourceAnchor;
+  int? _sourceRun;
+
+  @override
+  void didUpdateWidget(covariant SearchResultView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_sourceChoices != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _refreshSourceChoices();
+      });
+    }
+  }
 
   @override
   void initState() {
@@ -364,12 +462,25 @@ class _SearchResultViewState extends State<SearchResultView> {
     ];
   }
 
-  List<Vod> _visibleOf(SiteSearchEntry entry) => filterSearchResults(
-    entry.result?.list ?? const [],
-    _outcome.keyword,
-    _similarity,
-    titleOf: (vod) => vod.vodName,
-  );
+  bool _isBrowsableFolder(Vod vod) =>
+      vod.isFolder && !isBridgeFolderVodId(vod.vodId);
+
+  List<Vod> _visibleOf(SiteSearchEntry entry) {
+    final extras = widget.extraItemsOf?.call(entry.siteKey) ?? const <Vod>[];
+    final extraIds = {for (final vod in extras) vod.vodId};
+    final seen = <String>{};
+    final items = <Vod>[
+      for (final vod in [...?entry.result?.list, ...extras])
+        if (seen.add(vod.vodId)) vod,
+    ];
+    return filterSearchResults(
+      items,
+      _outcome.keyword,
+      _similarity,
+      titleOf: (vod) => vod.vodName,
+      bypass: (vod) => _isBrowsableFolder(vod) || extraIds.contains(vod.vodId),
+    );
+  }
 
   /// 有结果的站点（保留被相似度滤成空的站点，否则用户无法选中它继续翻页
   /// 去找命中项）。
@@ -402,6 +513,84 @@ class _SearchResultViewState extends State<SearchResultView> {
   List<Vod> get _allViewVods => [
     for (final entry in _rawEntries) ..._visibleOf(entry),
   ];
+
+  List<(String, Vod)> get _allViewItems => [
+    for (final entry in _rawEntries)
+      for (final vod in _visibleOf(entry)) (entry.siteKey, vod),
+  ];
+
+  bool get _canMerge =>
+      widget.onMergeChanged != null &&
+      _activeSiteKey == _allSitesKey &&
+      _outcome.siteKey.isEmpty &&
+      (_outcome.totalSites > 1 || _outcome.results.length > 1);
+
+  List<AggregateSearchGroup> get _aggregateGroups => aggregateSearchResults([
+    for (final (siteKey, vod) in _allViewItems)
+      AggregateSearchSource(
+        siteKey: siteKey,
+        siteName: _outcome.entryOf(siteKey)?.siteName ?? siteKey,
+        vod: vod,
+      ),
+  ]);
+
+  void _refreshSourceChoices() {
+    final anchor = _sourceAnchor;
+    final choices = _sourceChoices;
+    if (anchor == null || choices == null) return;
+    if (_outcome.cancelled || _outcome.runId != _sourceRun) {
+      choices.value = const [];
+      return;
+    }
+    choices.value = [
+      for (final group in _aggregateGroups)
+        if (group.sources.any(
+          (item) =>
+              item.siteKey == anchor.siteKey &&
+              item.vod.vodId == anchor.vod.vodId,
+        ))
+          ...group.sources,
+    ];
+  }
+
+  Future<void> _chooseAggregateSource(AggregateSearchGroup group) async {
+    final choices = ValueNotifier(group.sources);
+    _sourceChoices = choices;
+    _sourceAnchor = group.sources.first;
+    _sourceRun = _outcome.runId;
+    try {
+      final selected = await showAggregateSearchSourceDialog(
+        context: context,
+        sources: choices,
+        title: group.representative.vod.vodName,
+      );
+      if (!mounted ||
+          selected == null ||
+          _outcome.cancelled ||
+          _outcome.runId != _sourceRun) {
+        return;
+      }
+      // The actual source object goes back to the existing folder/detail callback.
+      widget.onTapItem(selected.siteKey, selected.vod);
+    } finally {
+      if (identical(_sourceChoices, choices)) {
+        _sourceChoices = null;
+        _sourceAnchor = null;
+        _sourceRun = null;
+      }
+      choices.dispose();
+    }
+  }
+
+  List<(String, Vod)> get _visibleCandidates {
+    final active = _activeEntry;
+    final entries = active == null ? _rawEntries : [active];
+    return [
+      for (final entry in entries)
+        for (final vod in _visibleOf(entry))
+          if (!_isBrowsableFolder(vod)) (entry.siteKey, vod),
+    ];
+  }
 
   // ---------------------------------------------------------------------------
   // 分页
@@ -545,7 +734,23 @@ class _SearchResultViewState extends State<SearchResultView> {
     final groups = _resultGroups;
     final custom = !_similarityPresets.contains(_similarity);
     final showGroups = groups.isNotEmpty;
-    if (!showGroups && !widget.showSimilarity) return null;
+    final candidates = widget.showBulkSelection
+        ? _visibleCandidates
+        : const <(String, Vod)>[];
+    final toggleVisible = widget.onToggleVisibleSelection;
+    final allSelected =
+        candidates.isNotEmpty &&
+        candidates.every(
+          (candidate) =>
+              widget.isSelected?.call(candidate.$1, candidate.$2) ?? false,
+        );
+    final showBulkToggle = widget.showBulkSelection && candidates.isNotEmpty;
+    if (!showGroups &&
+        !widget.showSimilarity &&
+        !showBulkToggle &&
+        !_canMerge) {
+      return null;
+    }
     return Padding(
       padding: const EdgeInsets.all(AppSpace.md),
       child: Material(
@@ -554,6 +759,18 @@ class _SearchResultViewState extends State<SearchResultView> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_canMerge)
+              Align(
+                alignment: Alignment.centerRight,
+                child: FilterChip(
+                  key: ValueKey('${widget.keyPrefix}-merge-results'),
+                  selected: widget.mergeResults,
+                  avatar: const Icon(Icons.merge_outlined, size: 18),
+                  label: Text(widget.mergeResults ? '已聚合' : '聚合'),
+                  tooltip: '合并同名跨站结果，点击卡片选择原站点',
+                  onSelected: (value) => widget.onMergeChanged?.call(value),
+                ),
+              ),
             if (showGroups)
               ConstrainedBox(
                 key: ValueKey('${widget.keyPrefix}-filter-groups'),
@@ -599,7 +816,7 @@ class _SearchResultViewState extends State<SearchResultView> {
               ),
             if (showGroups && widget.showSimilarity)
               const SizedBox(height: AppSpace.xs),
-            if (widget.showSimilarity)
+            if (widget.showSimilarity && !showBulkToggle)
               Wrap(
                 key: ValueKey('${widget.keyPrefix}-filter-similarity'),
                 spacing: AppSpace.sm,
@@ -625,6 +842,64 @@ class _SearchResultViewState extends State<SearchResultView> {
                     onTap: _openSimilaritySlider,
                     selectable: true,
                   ),
+                ],
+              ),
+            if (showBulkToggle)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (widget.showSimilarity)
+                    Expanded(
+                      child: Wrap(
+                        key: ValueKey('${widget.keyPrefix}-filter-similarity'),
+                        spacing: AppSpace.sm,
+                        runSpacing: AppSpace.sm,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          const Text(
+                            '相似度:',
+                            style: TextStyle(fontWeight: FontWeight.w500),
+                          ),
+                          for (final value in _similarityPresets)
+                            TagChip(
+                              key: ValueKey(
+                                '${widget.keyPrefix}-similarity-$value',
+                              ),
+                              label: _similarityLabel(value),
+                              selected: _similarity == value,
+                              onTap: () => _applySimilarity(value),
+                              selectable: true,
+                            ),
+                          TagChip(
+                            key: ValueKey(
+                              '${widget.keyPrefix}-similarity-custom',
+                            ),
+                            label: custom ? '≥$_similarity%' : '自定义…',
+                            selected: custom,
+                            onTap: _openSimilaritySlider,
+                            selectable: true,
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    const Spacer(),
+                  if (showBulkToggle) ...[
+                    if (widget.showSimilarity)
+                      const SizedBox(width: AppSpace.sm),
+                    TagChip(
+                      keyValue: '${widget.keyPrefix}-select-visible',
+                      icon: allSelected
+                          ? Icons.deselect_outlined
+                          : Icons.select_all,
+                      label: allSelected ? '清除当前结果选择' : '全选当前结果',
+                      selected: allSelected,
+                      selectable: true,
+                      onTap: toggleVisible == null
+                          ? null
+                          : () => toggleVisible(candidates, !allSelected),
+                    ),
+                  ],
                 ],
               ),
           ],
@@ -722,15 +997,19 @@ class _SearchResultViewState extends State<SearchResultView> {
   Widget _buildActiveResults() {
     final active = _activeEntry;
     if (active == null) {
-      final vods = _allViewVods;
-      if (vods.isEmpty) return _buildNoVisibleResults();
-      return _buildResultPane(vods, footer: _buildAllViewPagingHint());
+      final items = _allViewItems;
+      if (items.isEmpty) return _buildNoVisibleResults();
+      return _buildResultPane(
+        items,
+        footer: _buildAllViewPagingHint(),
+        aggregates: _canMerge && widget.mergeResults ? _aggregateGroups : null,
+      );
     }
     final visible = _visibleOf(active);
     final footer = _buildPagingFooter(active);
     if (visible.isEmpty) {
       return _buildResultPane(
-        const [],
+        const <(String, Vod)>[],
         footer: footer,
         placeholder: EmptyState(
           icon: Icons.filter_alt_off_outlined,
@@ -739,17 +1018,22 @@ class _SearchResultViewState extends State<SearchResultView> {
         ),
       );
     }
-    return _buildResultPane(visible, footer: footer);
+    return _buildResultPane([
+      for (final vod in visible) (active.siteKey, vod),
+    ], footer: footer);
   }
 
   /// 独立面板保留固定页脚；壳层的页脚随海报墙滚动，末尾再留 Dock 空间。
   /// 页脚与海报墙放进同一个 Column，保证离屏时也已构建、可定位。
   Widget _buildResultPane(
-    List<Vod> vods, {
+    List<(String, Vod)> items, {
     required Widget footer,
     Widget? placeholder,
+    List<AggregateSearchGroup>? aggregates,
   }) {
-    final active = _activeEntry;
+    final cards = aggregates == null
+        ? [for (final (siteKey, vod) in items) _buildResultCard(vod, siteKey)]
+        : [for (final group in aggregates) _buildAggregateCard(group)];
     if (shellDockBottomInsetOf(context) > 0) {
       return ShellScrollUnderlap(
         viewportBottom: widget.underlapViewportBottom,
@@ -761,19 +1045,13 @@ class _SearchResultViewState extends State<SearchResultView> {
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (vods.isEmpty)
+                if (items.isEmpty)
                   placeholder ?? const SizedBox.shrink()
                 else
                   Wrap(
                     spacing: AppSpace.md,
                     runSpacing: AppSpace.md,
-                    children: [
-                      for (final vod in vods)
-                        _buildResultCard(
-                          vod,
-                          active?.siteKey ?? _ownerSiteKeyOf(vod),
-                        ),
-                    ],
+                    children: [...cards],
                   ),
                 Center(child: footer),
               ],
@@ -782,7 +1060,7 @@ class _SearchResultViewState extends State<SearchResultView> {
         ),
       );
     }
-    if (vods.isEmpty) {
+    if (items.isEmpty) {
       return Column(
         children: [
           Expanded(child: placeholder ?? const SizedBox.shrink()),
@@ -803,13 +1081,7 @@ class _SearchResultViewState extends State<SearchResultView> {
                 Wrap(
                   spacing: AppSpace.md,
                   runSpacing: AppSpace.md,
-                  children: [
-                    for (final vod in vods)
-                      _buildResultCard(
-                        vod,
-                        active?.siteKey ?? _ownerSiteKeyOf(vod),
-                      ),
-                  ],
+                  children: [...cards],
                 ),
               ],
             ),
@@ -834,28 +1106,62 @@ class _SearchResultViewState extends State<SearchResultView> {
     );
   }
 
-  /// 合并视图里这条结果属于哪个站点（`Wrap` 抹掉了站点边界）。
-  String _ownerSiteKeyOf(Vod vod) {
-    for (final entry in _rawEntries) {
-      if (entry.result?.list.any((item) => identical(item, vod)) ?? false) {
-        return entry.siteKey;
-      }
+  Widget _buildAggregateCard(AggregateSearchGroup group) {
+    if (group.sources.length == 1) {
+      final source = group.sources.single;
+      return _buildResultCard(source.vod, source.siteKey);
     }
-    return '';
+    return PosterCard(
+      key: ValueKey(group.key),
+      title: group.representative.vod.vodName,
+      imageUrl: group.imageUrl,
+      subtitle: [
+        group.year,
+        group.remarks ?? '',
+      ].where((value) => value.isNotEmpty).join(' · '),
+      overlay: Align(
+        alignment: Alignment.topRight,
+        child: Padding(
+          padding: const EdgeInsets.all(AppSpace.xs),
+          child: _CornerBadge(text: '${group.sourceCount}个源', highlight: true),
+        ),
+      ),
+      onTap: () => unawaited(_chooseAggregateSource(group)),
+    );
   }
 
   Widget _buildResultCard(Vod vod, String siteKey) {
     final subtitleOf = widget.subtitleOf;
     final overlayOf = widget.overlayOf;
+    final isFolder = _isBrowsableFolder(vod);
     return PosterCard(
       key: ValueKey(widget.itemKeyOf(siteKey, vod.vodId)),
       posterKey: ValueKey('${widget.keyPrefix}-poster-$siteKey-${vod.vodId}'),
       title: vod.vodName,
       imageUrl: vod.vodPic,
-      subtitle: subtitleOf != null ? subtitleOf(siteKey, vod) : vod.vodRemarks,
+      subtitle: isFolder
+          ? [if (subtitleOf != null) subtitleOf(siteKey, vod), vod.vodRemarks]
+                .whereType<String>()
+                .map((text) => text.trim())
+                .where((text) => text.isNotEmpty)
+                .toSet()
+                .join(' · ')
+          : subtitleOf != null
+          ? subtitleOf(siteKey, vod)
+          : vod.vodRemarks,
+      folder: isFolder,
       highlighted: widget.isSelected?.call(siteKey, vod) ?? false,
-      overlay: overlayOf?.call(siteKey, vod),
-      onTap: () => widget.onTapItem(siteKey, vod),
+      overlay: isFolder ? null : overlayOf?.call(siteKey, vod),
+      onTap: () {
+        if (isFolder) {
+          final onOpenFolder = widget.onOpenFolder;
+          if (onOpenFolder != null) {
+            unawaited(onOpenFolder(siteKey, vod));
+            return;
+          }
+        }
+        widget.onTapItem(siteKey, vod);
+      },
     );
   }
 

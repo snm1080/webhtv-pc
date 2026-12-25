@@ -12,6 +12,7 @@ import '../core/external_meta.dart';
 import '../core/meta_override.dart';
 import '../core/meta_pipeline.dart';
 import '../core/meta_source.dart';
+import '../core/detail_ratings.dart';
 import '../core/detail_recommendation.dart';
 import '../core/detail_source_merge.dart';
 import '../core/navigation_playback.dart';
@@ -20,6 +21,7 @@ import '../core/resume_migration.dart';
 import '../core/resume_matching.dart';
 import '../services/navigation_playback_session.dart';
 import '../core/episode_aggregation.dart';
+import '../core/episode_preload.dart';
 import '../core/episode_manual_match.dart';
 import 'detail_recommendation_state.dart';
 import 'home_hero_session.dart';
@@ -42,6 +44,7 @@ import 'package:sqlite3/sqlite3.dart' show Row;
 import '../core/ad_rules.dart';
 import '../core/ad_block_stats.dart';
 import '../core/ad_rule_library.dart';
+import '../core/imported_ad_rule_candidates.dart';
 import '../core/android_adb_profile.dart';
 import '../core/android_bridge.dart';
 import '../core/android_config_execution.dart';
@@ -69,6 +72,9 @@ import '../core/config_parser.dart';
 import '../core/danmaku_match.dart';
 import '../core/danmaku_settings.dart';
 import '../core/danmaku_style.dart';
+import '../services/danmaku_font_service.dart';
+import '../core/webdav_sync.dart';
+import '../services/webdav_preferences_store.dart';
 import '../core/doh.dart';
 import '../core/doh_settings.dart';
 import '../core/following.dart';
@@ -77,8 +83,12 @@ import '../core/session_recovery.dart';
 import '../core/backup_manifest.dart';
 import '../services/backup_service.dart';
 import '../services/bangumi_service.dart';
+import '../services/calendar_discovery_service.dart';
+import '../services/tmdb_calendar_client.dart';
 import '../services/doh_resolver.dart';
 import '../services/following_progress_service.dart';
+import '../core/home_recommendation_signal.dart';
+import '../services/home_recommendation_signal_store.dart';
 import '../services/following_service.dart';
 import '../services/following_air_time_service.dart';
 import '../services/notification_service.dart';
@@ -88,6 +98,7 @@ import '../services/sniff_runtime.dart';
 import '../core/history_aggregation.dart';
 import '../core/history_grouping.dart';
 import '../core/history_scope.dart';
+import '../core/history_share_detail.dart';
 import '../core/history_view.dart';
 import '../core/history_cross_site.dart';
 import '../core/live_settings.dart';
@@ -102,11 +113,14 @@ import '../core/playback_lines.dart';
 import '../core/playback_platform.dart';
 import '../core/player_buttons.dart';
 import '../core/outbound_proxy.dart';
+import '../core/config_failover.dart';
 import '../core/parse_failover.dart';
 import '../core/player_options.dart';
 import '../core/edited_hls_timeline.dart';
 import '../core/player_tracks.dart';
+import '../core/pan_check.dart';
 import '../core/protocol.dart';
+import '../core/resume_episode.dart';
 import '../core/proxy_policy.dart';
 import '../core/realtime_sync.dart';
 import '../core/spider_account.dart';
@@ -117,6 +131,7 @@ import '../core/site_injection.dart';
 import '../core/site_group_rules.dart';
 import '../core/site_order.dart';
 import '../core/search_site_scope.dart';
+import '../core/skip_plan.dart' show RawSkipSegment;
 import '../core/skip_segments.dart';
 import '../core/subtitle_provider.dart';
 import '../core/subtitle_settings.dart';
@@ -128,6 +143,8 @@ import '../services/tmdb_route_selector.dart';
 import '../core/viewing_metadata.dart';
 import '../core/tmdb_subscription.dart';
 import '../core/push_parser.dart';
+import '../core/source_meta_resolver.dart';
+import '../core/tmdb_detail_model.dart';
 import '../core/tmdb_identity.dart';
 import '../core/tmdb_playback.dart';
 import '../core/tmdb_title.dart';
@@ -163,6 +180,7 @@ import '../services/proxy_server.dart';
 import '../services/python_environment.dart';
 import '../services/realtime_sync_engine.dart';
 import '../services/search_suggest_service.dart';
+import '../services/search_preferences_store.dart';
 import '../services/parse_service.dart';
 import '../services/site_service.dart';
 import '../services/spider_cache_retention.dart';
@@ -179,6 +197,7 @@ import '../services/douban_recommendation_service.dart';
 import '../services/external_meta_service.dart';
 import '../services/storage.dart';
 import '../services/viewing_report_metadata.dart';
+import '../services/viewing_report_loader.dart';
 import '../services/sync_client.dart';
 import '../services/sync_server.dart';
 import '../services/tmdb_cache.dart';
@@ -201,7 +220,10 @@ import '../services/tmdb_stores.dart';
 import 'local_site_sources.dart';
 import 'playback_source_context.dart';
 import 'search_state.dart';
+import '../core/sync_coordinator.dart';
+import 'lan_mesh_sync.dart';
 import 'sync_state.dart';
+import 'webdav_sync_state.dart';
 import 'tmdb_state.dart';
 
 part 'navigation_playback_state.dart';
@@ -307,6 +329,32 @@ enum _ConfigRefreshOutcome {
 
   /// 用户在这几秒里改过配置（导入/切换/编辑/删除）：本轮作废。
   skipped,
+}
+
+/// 配置抓取在一次候选尝试中的结局。
+class _ConfigFetchResult {
+  const _ConfigFetchResult({
+    required this.imported,
+    required this.attemptedAddress,
+    required this.failoverUsed,
+    required this.fromRepository,
+  });
+
+  final ImportedConfig imported;
+
+  /// 本次实际命中的候选地址（`imported.origin` 可能是其重定向后的最终地址）。
+  final String attemptedAddress;
+
+  /// 主地址失败后由备用地址命中。
+  final bool failoverUsed;
+
+  /// 命中的内容本身是配置仓库（校验值属于条目地址而非仓库地址）。
+  final bool fromRepository;
+}
+
+/// 配置抓取被更新一轮操作作废时抛出。
+class _ConfigFetchCancelled implements Exception {
+  const _ConfigFetchCancelled();
 }
 
 /// 管理型（ADB）记录的内部传输标记（`configs.bridge_transport`）。
@@ -416,9 +464,33 @@ final class EpisodePreload {
   late final Future<void> prepared;
   final _cancellation = RequestCancellation();
   ProxySession? _session;
+  Uri? _target;
   PlaybackDecision? _decision;
   int _startMs = 0;
   int _durationMs = 0;
+  EpisodePreloadOpeningHandoff? _opening;
+}
+
+/// 在这一次打开详情时复用刚核验的站源响应，避免再次请求分享链接。
+class _CheckedHistoryShare extends Vod {
+  _CheckedHistoryShare(Vod saved, this.expected, this._response)
+    : super(
+        vodId: saved.vodId,
+        vodName: saved.vodName,
+        vodPic: saved.vodPic,
+        vodYear: saved.vodYear,
+        verifiedHistoryIdentity: expected.identity,
+        extra: saved.extra,
+      );
+
+  final TmdbItem expected;
+  SiteCallResult<SiteResult>? _response;
+
+  SiteCallResult<SiteResult>? takeResponse() {
+    final first = _response;
+    _response = null;
+    return first;
+  }
 }
 
 class AppState extends ChangeNotifier
@@ -545,6 +617,7 @@ class AppState extends ChangeNotifier
     );
     // 去广告：用户规则库与统计各自一个文件（都属用户数据，随备份迁移）。
     _adRuleLibraryStore = _createAdRuleLibraryStore();
+    _importedAdRuleCandidates = _createImportedAdRuleCandidates();
     _adBlockStatsStore = AdBlockStatsStore(
       path: p.join(this.paths.dataDir, adBlockStatsFileName),
       log: this.log,
@@ -612,6 +685,7 @@ class AppState extends ChangeNotifier
         return () => epoch == _configMutationEpoch;
       },
       onBridgeConfigSaved: _acceptCurrentBridgeTmdbCredential,
+      meshHandler: _handleMeshRequest,
       bridgeService: _injectedBridgeService,
       client: _injectedSyncClient,
       serverFactory: _injectedSyncServerFactory,
@@ -627,6 +701,23 @@ class AppState extends ChangeNotifier
     // 「重新打开后是自动接入了但是设置页面的状态没有及时更新」）。
     // `AndroidSettingsPage` 自己 `addListener` 所以它是新的，正是这个差异暴露了缺口。
     syncState.addListener(notifyListeners);
+    webDavSyncState = WebDavSyncState(
+      log: this.log,
+      settingsPath: this.paths.settingsPath,
+      journalFile: File(p.join(this.paths.dataDir, 'webdav', 'journal')),
+      profileId: p.normalize(File(this.paths.databasePath).absolute.path),
+      database: () => syncDatabase,
+      preferencesStore: () => _uiPreferences == null
+          ? null
+          : UiWebDavPreferencesStore(_uiPreferences!),
+      onSynced: () {
+        if (_disposed) return;
+        _configs = _database?.listConfigs() ?? _configs;
+        progressRevision.value++;
+        notifySyncedDataChanged();
+      },
+    );
+    webDavSyncState.addListener(notifyListeners);
     _catBundle = CatBundle(rootDir: p.join(this.paths.dataDir, 'catbundle'));
     // TMDB 服务：配置引用是函数（设置页保存后无需重建服务）。
     //
@@ -642,6 +733,7 @@ class AppState extends ChangeNotifier
           cache: _tmdbCache,
           routeSelector: _tmdbRoutes,
         );
+    _tmdbService.onSeasonCached = _refreshHistoryMetadata;
     _tmdbAccount =
         tmdbAccount ??
         TmdbAccountService(
@@ -880,6 +972,7 @@ class AppState extends ChangeNotifier
   /// 规则库 store 在「恢复备份 / 重置数据」后会重建：它只在构造时读盘，
   /// 不重建就会继续拿内存里的旧条目去算生效规则。
   late AdRuleLibraryStore _adRuleLibraryStore;
+  late ImportedAdRuleCandidateStore _importedAdRuleCandidates;
   late final AdBlockStatsStore _adBlockStatsStore;
   late final AdBlockStatsService _adBlockStatsService;
 
@@ -961,6 +1054,46 @@ class AppState extends ChangeNotifier
   /// 默认全部关闭（P3）；设置落在 `<configDir>/settings.json` 的 `sync` 段
   /// （与 TMDB 同一份文件，各自保留对方的值）。
   late final SyncState syncState;
+  late final WebDavSyncState webDavSyncState;
+
+  LanMeshSync? _lanMesh;
+  LanMeshSync get lanMesh => _lanMesh ??= LanMeshSync(this);
+  StreamSubscription<void>? _portableChanges;
+
+  void _onPortableMutation() {
+    if (_disposed || incognito || SyncCoordinator.isAnyApplying) return;
+    _lanMesh?.onLocalMutation();
+  }
+
+  Future<bool> _handleMeshRequest(HttpRequest request) async {
+    final mesh = _lanMesh;
+    if (_disposed || incognito || mesh == null) return false;
+    return request.uri.path.startsWith('/p2p/v1/')
+        ? mesh.httpHandler(request)
+        : mesh.webManageHandler(request);
+  }
+
+  Future<void> _startLanMesh() async {
+    if (_disposed || _database == null) return;
+    await _portableChanges?.cancel();
+    if (_disposed) return;
+    _portableChanges = _database?.portableUpdates.listen(
+      (_) => _onPortableMutation(),
+    );
+    try {
+      await lanMesh.startDaemon(incognito: incognito);
+    } catch (_) {
+      if (!_disposed) log.warning('网格未能启动，可在设置中重试', scope: 'sync');
+    }
+  }
+
+  Future<void> _stopLanMesh() async {
+    final mesh = _lanMesh;
+    mesh?.cancel();
+    await _portableChanges?.cancel();
+    _portableChanges = null;
+    await mesh?.stopDaemon();
+  }
 
   StartupInfo? _startupInfo;
   List<String> _storageWarnings = const [];
@@ -992,13 +1125,19 @@ class AppState extends ChangeNotifier
   int _categoryPage = 1;
   bool _categoryHasMore = false;
   bool _categoryLoadingMore = false;
+  AppError? _categoryAppendError;
 
   /// 分类请求运行号：切分类 / 换筛选 / 换站点后，在途的下一页响应必须丢弃。
   ///
   /// 没有它时，用户「切到别的分类」与「上一分类第 2 页的响应」会赛跑：迟到
   /// 的追加会把旧分类的内容拼到新分类列表后面。
   int _homeRunId = 0;
+  int? _silentHomeRun;
+  bool get refreshingHome => _silentHomeRun == _homeRunId;
   int _categoryRunId = 0;
+  int _categoryLoadGeneration = 0;
+  RequestCancellation? _categoryLoadCancel;
+  RequestCancellation? _categoryLoadMoreCancel;
 
   List<ConfigRecord> _configs = const [];
   String? _importDiagnosticsSummary;
@@ -1056,6 +1195,34 @@ class AppState extends ChangeNotifier
   /// 并发度直接决定「搜一轮要等多久」，但太高会打满对端或触发限流，
   /// 所以做成设置项而不是写死。
   int get searchThread => _uiPreferences?.searchThread ?? 20;
+
+  SearchPreferencesStore? _searchPreferences;
+  SearchPreferencesStore get _aggregateSearchPreferences =>
+      _searchPreferences ??= SearchPreferencesStore(
+        path: p.join(paths.configDir, 'aggregate-search.json'),
+        log: log,
+      );
+  bool get searchAggregate => _aggregateSearchPreferences.aggregate;
+  bool get searchAggregateMerge => _aggregateSearchPreferences.merge;
+  List<String>? get aggregateSearchSiteKeys =>
+      _aggregateSearchPreferences.siteKeys;
+
+  /// Search-page preferences only; quick/source-swap searches keep their scope.
+  Future<bool> setAggregateSearchPreferences({
+    bool? aggregate,
+    bool? merge,
+    List<String>? siteKeys,
+    bool resetSiteKeys = false,
+  }) async {
+    final saved = await _aggregateSearchPreferences.save(
+      aggregate: aggregate,
+      merge: merge,
+      siteKeys: siteKeys,
+      resetSiteKeys: resetSiteKeys,
+    );
+    if (saved && !_disposed) notifyListeners();
+    return saved;
+  }
 
   /// 最近一次播放决策，供播放器页与日志页展示。
   PlaybackDecision? _lastDecision;
@@ -1146,8 +1313,10 @@ class AppState extends ChangeNotifier
   int _resolvedImageRouteVersion = -1;
 
   /// 图片失败回报的时间窗（自动线路的失败切换防抖）。
-  final Map<String, List<DateTime>> _imageRouteFailures = {};
+  final Map<String, Map<String, DateTime>> _imageRouteFailures = {};
   DateTime? _lastAutoProbeAt;
+  Future<String>? _autoRouteProbeFuture;
+  TmdbCancellationToken? _autoRouteProbeCancellation;
 
   /// 仅供测试：断言 TMDB 服务确实拿到了磁盘缓存（目录指向 [paths] 的缓存根）。
   @visibleForTesting
@@ -1223,28 +1392,71 @@ class AppState extends ChangeNotifier
   ///
   /// 只测图片：API 的延迟来自真实请求（成功即记账、失败进冷却），单独探一次
   /// 还要凭据，意义不大。返回一句人话给设置页。
-  Future<String> refreshTmdbAutoRoutes() async {
-    if (!_tmdbConfigStore.loaded) return 'TMDB 设置尚未加载';
-    if (!tmdbIsAutoRoute(tmdbUserConfig.imageBase)) return '当前不是自动线路';
-    for (final route in tmdbImageAutoCandidates) {
-      final probe = await _tmdbService.probeImageRoute(route);
-      if (probe.ok) {
-        _tmdbRoutes.success(TmdbRouteKind.image, route, probe.elapsed);
-      } else {
-        _tmdbRoutes.failure(TmdbRouteKind.image, route);
+  Future<String> refreshTmdbAutoRoutes() {
+    if (_disposed || !_tmdbConfigStore.loaded) {
+      return Future.value('TMDB 设置尚未加载');
+    }
+    final configured = tmdbUserConfig;
+    if (!tmdbIsAutoRoute(configured.imageBase)) {
+      return Future.value('当前不是自动线路');
+    }
+    final pending = _autoRouteProbeFuture;
+    if (pending != null) return pending;
+    final cancel = TmdbCancellationToken();
+    _autoRouteProbeCancellation = cancel;
+    _lastAutoProbeAt = DateTime.now();
+    return _autoRouteProbeFuture = _probeTmdbAutoRoutes(configured, cancel);
+  }
+
+  Future<String> _probeTmdbAutoRoutes(
+    TmdbConfig configured,
+    TmdbCancellationToken cancel,
+  ) async {
+    final configEpoch = _configMutationEpoch;
+    final activeRecordId = _activeRecord?.id;
+    bool current() =>
+        !_disposed &&
+        !cancel.isCancelled &&
+        configEpoch == _configMutationEpoch &&
+        activeRecordId == _activeRecord?.id &&
+        identical(_autoRouteProbeCancellation, cancel) &&
+        identical(tmdbUserConfig, configured);
+    try {
+      for (final route in tmdbImageAutoCandidates) {
+        final probe = await _tmdbService.probeImageRoute(route, cancel: cancel);
+        if (!current()) return '当前不是自动线路';
+        if (probe.ok) {
+          _tmdbRoutes.success(TmdbRouteKind.image, route, probe.elapsed);
+          _imageRouteFailures.remove(route);
+        } else if (!_tmdbRoutes.isCooling(TmdbRouteKind.image, route)) {
+          _tmdbRoutes.failure(TmdbRouteKind.image, route);
+        }
+      }
+      _notifyIfAlive();
+      final best = _tmdbRoutes.preferred(
+        TmdbRouteKind.image,
+        tmdbImageAutoCandidates,
+      );
+      final latency = _tmdbRoutes.latencyOf(TmdbRouteKind.image, best);
+      final host = Uri.tryParse(best)?.host ?? best;
+      final ms = latency == null ? '未测到' : '${latency.inMilliseconds} ms';
+      log.info('TMDB 图片自动线路：$host（$ms）', scope: 'tmdb');
+      return '自动线路已测速：$host · $ms';
+    } finally {
+      if (identical(_autoRouteProbeCancellation, cancel)) {
+        _autoRouteProbeFuture = null;
+        _autoRouteProbeCancellation = null;
       }
     }
-    _lastAutoProbeAt = DateTime.now();
-    _notifyIfAlive();
-    final best = _tmdbRoutes.preferred(
-      TmdbRouteKind.image,
-      tmdbImageAutoCandidates,
-    );
-    final latency = _tmdbRoutes.latencyOf(TmdbRouteKind.image, best);
-    final host = Uri.tryParse(best)?.host ?? best;
-    final ms = latency == null ? '未测到' : '${latency.inMilliseconds} ms';
-    log.info('TMDB 图片自动线路：$host（$ms）', scope: 'tmdb');
-    return '自动线路已测速：$host · $ms';
+  }
+
+  void _resetTmdbAutoRoutes() {
+    _autoRouteProbeCancellation?.cancel();
+    _autoRouteProbeCancellation = null;
+    _autoRouteProbeFuture = null;
+    _lastAutoProbeAt = null;
+    _imageRouteFailures.clear();
+    _tmdbRoutes.clear();
   }
 
   /// 图片加载失败的回报入口（自动线路的失败切换）。
@@ -1252,16 +1464,18 @@ class AppState extends ChangeNotifier
   /// 单张坏图（被删掉的海报、404）不代表线路坏，因此要求 **60 秒内同一线路
   /// 连续两张**失败才切换；切换后异步重测一次，让排序反映真实延迟。
   void reportTmdbImageFailure(String url) {
-    if (!_tmdbConfigStore.loaded) return;
+    if (_disposed || !_tmdbConfigStore.loaded) return;
     if (!tmdbIsAutoRoute(tmdbUserConfig.imageBase)) return;
     final route = tmdbImageRouteOfUrl(url, tmdbImageAutoCandidates);
     if (route == null) return;
+    if (_tmdbRoutes.isCooling(TmdbRouteKind.image, route)) return;
     final now = DateTime.now();
-    final failures = _imageRouteFailures.putIfAbsent(route, () => <DateTime>[]);
-    failures.add(now);
+    final failures = _imageRouteFailures.putIfAbsent(route, () => {});
     failures.removeWhere(
-      (at) => now.difference(at) > const Duration(seconds: 60),
+      (_, at) => now.difference(at) > const Duration(seconds: 60),
     );
+    if (failures.containsKey(url)) return;
+    failures[url] = now;
     if (failures.length < 2) return;
     failures.clear();
     _tmdbRoutes.failure(TmdbRouteKind.image, route);
@@ -1274,6 +1488,7 @@ class AppState extends ChangeNotifier
   }
 
   void _beginCurrentTmdbCredentialScope() {
+    _resetTmdbAutoRoutes();
     final record = _activeRecord;
     _tmdbSubscription.beginScope(
       record?.id ?? 0,
@@ -1287,6 +1502,7 @@ class AppState extends ChangeNotifier
     int configId,
     String sourceKey,
   ) {
+    _resetTmdbAutoRoutes();
     final epoch = _tmdbSubscription.beginScope(configId, sourceKey);
     final accepted = _tmdbSubscription.accept(
       imported.tmdbApiKeyCandidate,
@@ -1496,8 +1712,17 @@ class AppState extends ChangeNotifier
   Future<MultiSiteSearchOutcome?> searchRecommendation(String title) async {
     if (_siteService == null) return null;
     final site = selectedSite;
+    if (site?.indexs == 1) {
+      return searchAll(
+        title,
+        scope: SearchSiteScope.only([
+          for (final item in siteItems)
+            if (item.site.key != site!.key) item.site.key,
+        ]),
+      );
+    }
     if (site != null) {
-      final outcome = await searchAll(title, siteKey: site.key);
+      final outcome = await searchAll(title, siteKey: site.key, quick: true);
       if (outcome.cancelled || !identical(outcome, _activeSearch)) {
         return outcome;
       }
@@ -2105,6 +2330,7 @@ class AppState extends ChangeNotifier
               ),
       );
       if (keyword != null) {
+        final rawType = '${vod.extra['type_name'] ?? ''}'.trim();
         await tmdb.loadMatch(
           generation: generation,
           sourceTitle: vod.vodName,
@@ -2113,6 +2339,12 @@ class AppState extends ChangeNotifier
           vodName: vod.vodName,
           vodRemarks: vod.vodRemarks,
           vodYear: vod.vodYear,
+          vodTypeName: rawType.isEmpty ? null : rawType,
+          vodArea: vod.vodArea,
+          vodActor: vod.vodActor,
+          vodDirector: vod.vodDirector,
+          vodContent: vod.vodContent,
+          playLines: lines ?? playLinesOf(vod),
         );
         if (generation != tmdb.generation ||
             detailGeneration != _detailRunId ||
@@ -2192,6 +2424,7 @@ class AppState extends ChangeNotifier
         log: log,
         imdb: imdbRatingService,
         imdbEnabled: () => imdbRatingEnabled,
+        enabledRatingSources: () => enabledDetailRatingSources,
       );
 
   DetailRatingService? _detailRatingService;
@@ -2246,6 +2479,15 @@ class AppState extends ChangeNotifier
       externalMetaEnabled &&
       metaPipeline.orderOf(MetaField.rating).contains(MetaSourceKind.imdb);
 
+  /// 详情页当前启用的评分平台集合（与外部元数据总开关及评分管线保持一致）。
+  Set<RatingSource> get enabledDetailRatingSources {
+    if (!externalMetaEnabled) return const <RatingSource>{};
+    return {
+      for (final source in metaPipeline.orderOf(MetaField.rating))
+        ?RatingSource.fromMetaSource(source),
+    };
+  }
+
   bool get externalMetaEnabled => _uiPreferences?.externalMetaEnabled ?? true;
 
   /// 多来源元数据管线（逐字段优先/聚合）。
@@ -2261,7 +2503,10 @@ class AppState extends ChangeNotifier
     final store = _uiPreferences;
     if (store == null) return false;
     final saved = await store.pinMetaOverride(vodId, identity);
-    _externalMetaService?.clearCache(preserveComments: true);
+    _externalMetaService?.clearCache(
+      preserveComments: true,
+      preserveVideos: true,
+    );
     _notifyIfAlive();
     return saved;
   }
@@ -2270,7 +2515,10 @@ class AppState extends ChangeNotifier
     final store = _uiPreferences;
     if (store == null) return false;
     final saved = await store.unpinMetaOverride(vodId);
-    _externalMetaService?.clearCache(preserveComments: true);
+    _externalMetaService?.clearCache(
+      preserveComments: true,
+      preserveVideos: true,
+    );
     _notifyIfAlive();
     return saved;
   }
@@ -2281,8 +2529,15 @@ class AppState extends ChangeNotifier
     final commentsChanged =
         metaPipeline.ruleOf(MetaField.comments) !=
         pipeline.ruleOf(MetaField.comments);
+    final videosChanged =
+        metaPipeline.ruleOf(MetaField.videos) !=
+        pipeline.ruleOf(MetaField.videos);
     final saved = store.rememberMetaPipeline(pipeline);
-    _externalMetaService?.clearCache(preserveComments: !commentsChanged);
+    _externalMetaService?.clearCache(
+      preserveComments: !commentsChanged,
+      preserveVideos: !videosChanged,
+    );
+    if (videosChanged) _reloadRelatedTmdbVideos();
     notifyListeners();
     return saved;
   }
@@ -2292,6 +2547,12 @@ class AppState extends ChangeNotifier
     if (store == null) return false;
     final saved = store.rememberExternalMetaEnabled(enabled);
     _externalMetaService?.clearCache();
+    final videos = metaPipeline.ruleOf(MetaField.videos);
+    if (videos.mode == MetaFieldMode.priority &&
+        videos.order.firstOrNull == MetaSourceKind.douban &&
+        videos.order.contains(MetaSourceKind.tmdb)) {
+      _reloadRelatedTmdbVideos();
+    }
     notifyListeners();
     return saved;
   }
@@ -2317,6 +2578,61 @@ class AppState extends ChangeNotifier
   ///
   /// 惰性创建、随 `AppState` 一起销毁：它是**应用会话**的资源，不是某个
   /// `HomePage` 页面的。页面销毁只解除订阅，在途任务照常收尾。
+  HomeRecommendationSignalStore? _homeRecommendationSignals;
+
+  /// 仅读取已加载到内存的交互来源信号，绝不在 build/project 路径触发同步文件 I/O。
+  List<HomeInteractionSignal> get cachedHomeRecommendationSignals =>
+      _homeRecommendationSignals?.signals ?? const [];
+  HomeRecommendationSignalStore get homeRecommendationSignals =>
+      _homeRecommendationSignals ??= HomeRecommendationSignalStore(
+        file: File('${paths.dataDir}/home-recommendation-signals.json'),
+        clock: heroSessionClock,
+      );
+
+  /// 记录用户从推荐位/轨道点击查看详情的来源（隐身模式不落盘）。
+  void recordHomeRecommendationDetailOpen({
+    required HomeRecommendationOrigin origin,
+    required String title,
+    String? workKey,
+    int tmdbId = 0,
+    String mediaType = '',
+    List<String> genres = const [],
+    List<String> countries = const [],
+  }) {
+    if (incognito) return;
+    homeRecommendationSignals.recordDetailOpen(
+      origin: origin,
+      title: title,
+      workKey: workKey,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      genres: genres,
+      countries: countries,
+    );
+  }
+
+  /// 记录用户从推荐位/轨道直接起播的来源（隐身模式不落盘）。
+  void recordHomeRecommendationPlay({
+    required HomeRecommendationOrigin origin,
+    required String title,
+    String? workKey,
+    int tmdbId = 0,
+    String mediaType = '',
+    List<String> genres = const [],
+    List<String> countries = const [],
+  }) {
+    if (incognito) return;
+    homeRecommendationSignals.recordPlay(
+      origin: origin,
+      title: title,
+      workKey: workKey,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      genres: genres,
+      countries: countries,
+    );
+  }
+
   HomeHeroSession? _homeHeroSession;
   HomeHeroSession get homeHeroSession =>
       _homeHeroSession ??= HomeHeroSession(this, clock: heroSessionClock);
@@ -2428,6 +2744,15 @@ class AppState extends ChangeNotifier
   EpgService get epgService => _epgService ??=
       _injectedEpgService ?? EpgService(cacheDir: paths.cacheDir);
 
+  Future<ViewingReportSnapshot> loadViewingReport({DateTime? now}) =>
+      loadViewingReportSnapshot(
+        databasePath: _database == null ? null : paths.databasePath,
+        cacheDir: paths.cacheDir,
+        sourceKey: historySourceFilter,
+        includeWebDav: historyScopeIsGlobal,
+        now: now,
+      );
+
   /// Offline only; the provider tolerates absent stores and damaged cache rows.
   Map<int, ViewingMetadata> viewingReportMetadata(
     List<PlaybackHistory> records,
@@ -2514,6 +2839,15 @@ class AppState extends ChangeNotifier
   /// 是否正在加载「下一页」（滚动时防止同一页码被并发请求多次）。
   bool get categoryLoadingMore => _categoryLoadingMore;
 
+  /// 分类加载代际号：每次启动新一轮分类加载或重置分页时递增，供 UI 识别同分类刷新。
+  int get categoryLoadGeneration => _categoryLoadGeneration;
+
+  /// 分类追加/预载下一页失败时的错误（与页面级 [lastError] 分开）。
+  ///
+  /// 非空时自动滚动/预载暂停重发，页脚呈现可重试入口；切分类、换筛选或
+  /// 手动重试时清空。
+  AppError? get categoryAppendError => _categoryAppendError;
+
   /// 详情错误（与首页/分类/搜索共用的 [lastError] 分开）。
   ///
   /// 详情页可能叠在浏览页之上，而浏览页会渲染 `lastError`：详情失败若写进
@@ -2539,6 +2873,19 @@ class AppState extends ChangeNotifier
   /// 命名与 [searchHistory]（按关键词查播放历史的方法）区分，避免两者混淆。
   List<String> get recentSearchKeywords => _searchHistory;
 
+  Future<bool> rememberMeshSearchKeywords(List<String> values) async {
+    final store = _uiPreferences;
+    if (store == null || _disposed || incognito) return false;
+    if (!await store.replaceSearchKeywords(values) ||
+        _disposed ||
+        !identical(_uiPreferences, store)) {
+      return false;
+    }
+    _searchHistory = store.searchKeywords;
+    _notifyIfAlive();
+    return true;
+  }
+
   /// 读取某部作品上次使用的播放器画面模式。
   String? playerVideoFitModeFor({
     required String siteKey,
@@ -2562,6 +2909,15 @@ class AppState extends ChangeNotifier
           ) ??
           Future<void>.value(),
     );
+  }
+
+  Map<String, TrackChoice> get meshTrackChoices =>
+      _uiPreferences?.trackChoices ?? const {};
+
+  Future<bool> rememberMeshTrackChoice(String key, TrackChoice choice) {
+    final store = _uiPreferences;
+    if (store == null || _disposed || incognito) return Future.value(false);
+    return store.rememberTrackChoice(key, choice);
   }
 
   /// 读取某部作品某线路某集记下的轨道选择；没有记录时返回 null。
@@ -2864,6 +3220,13 @@ class AppState extends ChangeNotifier
   /// 订阅方必须**重新查库**而不是缓存上一次的结果：写入与通知之间有微小窗口。
   final ValueNotifier<int> progressRevision = ValueNotifier<int>(0);
 
+  /// 重刮可能只更新匹配缓存中的片名或海报，不改变历史行的作品身份。
+  final ValueNotifier<int> historyMetadataRevision = ValueNotifier<int>(0);
+
+  void _refreshHistoryMetadata() {
+    if (!_disposed) historyMetadataRevision.value++;
+  }
+
   /// 已成功落库的进度身份，在 [progressRevision] 通知之前更新。
   ({
     String sourceKey,
@@ -3145,19 +3508,28 @@ class AppState extends ChangeNotifier
     }
     try {
       final kind = directSpiderKind(site);
-      if (!activeRouter && kind != null && router.directSpiders[site.key] == null) {
-        final local = await _directRegistrarInstance.materializeSite(service!.appConfig, site);
+      if (!activeRouter &&
+          kind != null &&
+          router.directSpiders[site.key] == null) {
+        final local = await _directRegistrarInstance.materializeSite(
+          service!.appConfig,
+          site,
+        );
         if (_disposed) return;
         if (local != null) {
           router.setDirectSpiders({...router.directSpiders, site.key: local});
         }
       }
       final registry = router.registry;
-      final local = registry == null ? null : SpiderLocalBinding(registry: registry).resolve(site.api);
+      final local = registry == null
+          ? null
+          : SpiderLocalBinding(registry: registry).resolve(site.api);
       if (kind == DirectSpiderKind.py ||
           kind == DirectSpiderKind.catVod ||
           local?.manifest.runtime.toLowerCase().startsWith('python') == true) {
-        if (activeRouter && kind != null) await _waitForDirectRegistration(site);
+        if (activeRouter && kind != null) {
+          await _waitForDirectRegistration(site);
+        }
         await _preparePythonRuntimeQuietly(force: true);
         if (pythonEnvironmentBusy) await _pythonEnvironment.refresh();
       }
@@ -3342,7 +3714,14 @@ class AppState extends ChangeNotifier
   Future<bool> setIncognito(bool value) async {
     final store = _uiPreferences;
     if (store == null) return false;
-    final ok = await store.rememberIncognito(value);
+    final saved = store.rememberIncognito(value);
+    if (value) _lanMesh?.cancel();
+    try {
+      await _lanMesh?.onIncognitoChanged(incognito);
+    } catch (_) {
+      if (!_disposed) log.warning('网格状态切换失败', scope: 'sync');
+    }
+    final ok = await saved;
     _notifyIfAlive();
     return ok;
   }
@@ -3464,18 +3843,45 @@ class AppState extends ChangeNotifier
     log: log,
   );
 
-  /// 磁盘上的规则库/统计被整体替换后，重建内存视图。
+  ImportedAdRuleCandidateStore _createImportedAdRuleCandidates() =>
+      ImportedAdRuleCandidateStore(
+        path: p.join(paths.dataDir, importedAdRuleCandidatesFileName),
+        log: log,
+      );
+
+  void _collectImportedAdRuleCandidates(
+    AppConfig config,
+    String sourceName,
+    String sourceUrl,
+  ) {
+    try {
+      final candidates = analyzeInterfaceAdRules(
+        config: config.toJson(),
+        sourceName: sourceName,
+        sourceUrl: sourceUrl,
+      );
+      _importedAdRuleCandidates.merge(candidates, library: _adRuleLibraryStore);
+    } catch (_) {
+      log.warning('收集订阅广告规则候选失败（不影响配置加载）', scope: 'config');
+    }
+  }
+
+  /// 磁盘上的规则库/候选/统计被整体替换后，重建内存视图。
   ///
   /// 统计用 `reload()`：service 持有同一个 store 引用，换实例会让记账指向旧对象；
   /// 规则库没有 reload，只能重建 store——它没有别的持有者，界面每次读
   /// [adRuleLibrary] 都取当前这一份。
   void _reloadAdBlockUserData() {
     _adRuleLibraryStore = _createAdRuleLibraryStore();
+    _importedAdRuleCandidates = _createImportedAdRuleCandidates();
     _adBlockStatsStore.reload();
   }
 
   /// 用户规则库（本地文件；不含远程订阅与随包规则）。
   AdRuleLibraryStore get adRuleLibrary => _adRuleLibraryStore;
+
+  ImportedAdRuleCandidateStore get importedAdRuleCandidates =>
+      _importedAdRuleCandidates;
 
   /// 去广告统计入口。
   AdBlockStatsService get adBlockStats => _adBlockStatsService;
@@ -3940,6 +4346,47 @@ class AppState extends ChangeNotifier
     final ok = await store.rememberPlayerOptions(options);
     _notifyIfAlive();
     return ok;
+  }
+
+  DanmakuFontService? _danmakuFontService;
+
+  /// 弹幕外部字体服务（按 `paths.danmakuFontsDir` 懒初始化）。
+  DanmakuFontService get danmakuFonts => _danmakuFontService ??=
+      DanmakuFontService(directoryPath: paths.danmakuFontsDir);
+
+  /// 同步读取当前选中弹幕字体的已加载家族名（未加载或系统默认返回 null）。
+  String? get resolvedDanmakuFontFamily =>
+      danmakuFonts.cachedFamilyFor(danmakuStyle.fontKey);
+
+  /// 同步列出已导入的弹幕外部字体（供播放器弹层首帧同步打开）。
+  List<DanmakuFontEntry> listDanmakuFontsSync() => danmakuFonts.listFontsSync();
+
+  /// 列出已导入的弹幕外部字体。
+  Future<List<DanmakuFontEntry>> listDanmakuFonts() => danmakuFonts.listFonts();
+
+  /// 导入一个本地字体文件并立即可选。
+  Future<DanmakuFontEntry> importDanmakuFont(String sourcePath) async {
+    final entry = await danmakuFonts.importFont(sourcePath);
+    _notifyIfAlive();
+    return entry;
+  }
+
+  /// 删除受管弹幕字体；若正在使用该字体则自动回退系统默认。
+  Future<bool> deleteDanmakuFont(String key) async {
+    final removed = await danmakuFonts.deleteFont(key);
+    if (removed && danmakuStyle.fontKey == key.trim()) {
+      await setDanmakuStyle(danmakuStyle.copyWith(fontKey: ''));
+    } else if (removed) {
+      _notifyIfAlive();
+    }
+    return removed;
+  }
+
+  /// 确保指定键的外部字体已加载到引擎并返回可用 `fontFamily`。
+  Future<String?> loadDanmakuFont(String key) async {
+    final family = await danmakuFonts.ensureLoaded(key);
+    _notifyIfAlive();
+    return family;
   }
 
   /// 持久化弹幕显示样式（Phase 9 P0-7）。写盘失败不影响当前会话。
@@ -4572,6 +5019,7 @@ class AppState extends ChangeNotifier
 
     // 安卓接入与同步设置（Phase 5）：读取失败不阻塞启动，退回默认（全关）。
     await syncState.load();
+    await webDavSyncState.load(force: true);
 
     // TMDB 设置（`03` §5.3）：读取失败不阻塞启动，退回默认配置。
     await _tmdbConfigStore.load();
@@ -4583,6 +5031,7 @@ class AppState extends ChangeNotifier
 
     // UI 偏好（最近使用的站点）：同样不阻塞启动。
     final uiPreferences = UiPreferencesStore(
+      onPersisted: _onPortableMutation,
       path: paths.settingsPath,
       log: log,
     );
@@ -4663,6 +5112,11 @@ class AppState extends ChangeNotifier
               ? null
               : await _reserveCatConfig(record.origin);
           _config = reserved ?? parseConfigRecord(record.json);
+          _collectImportedAdRuleCandidates(
+            _config!,
+            record.name,
+            record.origin,
+          );
           _attachSiteService();
           log.info(
             '恢复配置：${record.name} sites=${_config!.sites.length} '
@@ -4709,6 +5163,7 @@ class AppState extends ChangeNotifier
     }
     // 追番调度：应用运行期间生效；关闭时不会创建定时器（测试也不会残留 Timer）。
     _restartFollowingTimer();
+    await _startLanMesh();
     _notifyIfAlive();
   }
 
@@ -4785,10 +5240,17 @@ class AppState extends ChangeNotifier
       if (contents.auxiliaryFiles[aiBackupReaderFile] case final bytes?) {
         await _writeFileAtomic(readerFile, bytes);
       }
-      // 去广告用户数据：备份里没有这两份就不动本地（旧备份照样能恢复）。
+      // 去广告用户数据：备份里缺少对应文件时不动本地（兼容旧备份）。
       if (contents.auxiliaryFiles[adRuleLibraryBackupFile] case final bytes?) {
         await _writeFileAtomic(
           File(p.join(paths.dataDir, adRuleLibraryFileName)),
+          bytes,
+        );
+      }
+      if (contents.auxiliaryFiles[adRuleCandidatesBackupFile]
+          case final bytes?) {
+        await _writeFileAtomic(
+          File(p.join(paths.dataDir, importedAdRuleCandidatesFileName)),
           bytes,
         );
       }
@@ -4846,8 +5308,12 @@ class AppState extends ChangeNotifier
       await importKaraokeUserFiles(paths, '{"schemaVersion":1,"files":{}}');
       final reader = File(p.join(paths.configDir, 'reader_tts.json'));
       if (await reader.exists()) await reader.delete();
-      // 去广告的两份也属「本地数据」：重置后用户的规则不该还留在盘上。
-      for (final name in [adRuleLibraryFileName, adBlockStatsFileName]) {
+      // 去广告规则、候选与统计也属于本地数据。
+      for (final name in [
+        adRuleLibraryFileName,
+        importedAdRuleCandidatesFileName,
+        adBlockStatsFileName,
+      ]) {
         final file = File(p.join(paths.dataDir, name));
         if (await file.exists()) await file.delete();
       }
@@ -4885,6 +5351,8 @@ class AppState extends ChangeNotifier
 
   /// 数据交换前清空所有引用旧库/旧配置的内存状态。
   Future<void> _prepareForDataSwap() async {
+    webDavSyncState.prepareForDatabaseChange();
+    await _stopLanMesh();
     cancelNavigationPlayback(null, 'data_swap');
     _cancelSearchWork();
     _tmdbSubscription.clear();
@@ -4977,6 +5445,15 @@ class AppState extends ChangeNotifier
     }
   }
 
+  void _reloadRelatedTmdbVideos() {
+    final state = _tmdbState;
+    if (state != null) {
+      unawaited(
+        state.loadVideos(generation: state.generation, resetPriority: true),
+      );
+    }
+  }
+
   /// TMDB 状态（`04` §2.2）。首次访问时构造；未配置时构造出的实例
   /// 会进入 `disabled` 阶段，不发起任何请求。
   TmdbState get tmdb => _tmdbState ??= TmdbState(
@@ -4986,6 +5463,14 @@ class AppState extends ChangeNotifier
     seasonService: _ensureTmdbSeasonService(),
     enrichmentService: _ensureTmdbEnrichmentService(),
     isCurrentRun: () => _tmdbRunId == _detailRunId,
+    videosEnabled: () =>
+        metaPipeline.orderOf(MetaField.videos).contains(MetaSourceKind.tmdb),
+    deferVideoRequests: () {
+      final videos = metaPipeline.ruleOf(MetaField.videos);
+      return externalMetaEnabled &&
+          videos.mode == MetaFieldMode.priority &&
+          videos.order.firstOrNull == MetaSourceKind.douban;
+    },
     onMatched: _rememberDetailIdentity,
   );
 
@@ -5088,12 +5573,33 @@ class AppState extends ChangeNotifier
 
   /// 追番真实播出时间服务（懒构造；测试可经 [attachFollowingAirTimeService] 替换）。
   FollowingAirTimeService? _followingAirTimeService;
+  CalendarDiscoveryService? _calendarDiscoveryService;
 
   /// 测试口子：注入假服务，避免单测打真实 TMDB 网络。
   @visibleForTesting
   void attachFollowingAirTimeService(FollowingAirTimeService service) {
     _followingAirTimeService = service;
   }
+
+  /// 测试口子：注入假多源发现服务，避免单测打真实网络。
+  @visibleForTesting
+  void attachCalendarDiscoveryService(CalendarDiscoveryService service) {
+    _calendarDiscoveryService = service;
+  }
+
+  CalendarDiscoveryService _ensureCalendarDiscoveryService() =>
+      _calendarDiscoveryService ??= CalendarDiscoveryService.live(
+        tmdbConfig: () => tmdbConfig,
+        traktClientId: () => calendarTraktClientId,
+        tmdbClient: TmdbCalendarClient.fromService(_tmdbService),
+        log: (message, {bool warning = false}) {
+          if (warning) {
+            log.warning(message, scope: 'calendar');
+          } else {
+            log.info(message, scope: 'calendar');
+          }
+        },
+      );
 
   FollowingAirTimeService? _ensureFollowingAirTimeService() {
     if (_database == null) return null;
@@ -5121,27 +5627,146 @@ class AppState extends ChangeNotifier
 
   /// 仅解析一条历史行的 TMDB 身份，不切换站点或当前详情的 TMDB 状态。
   ///
-  /// 先读**已落盘的匹配结论**：详情页（`state/tmdb_state.dart`）早就匹配过的
-  /// 作品在这里零请求，也不会再触发分季变体探测；只有从未匹配过才按片名走一次
-  /// [TmdbIdentityService.match]。两种命中都回写历史行（[rememberHistoryIdentity]），
-  /// 于是下一次读历史（首页取图、历史页聚合）直接就有身份，不必再匹配。
+  /// 先读**已落盘的匹配结论**：手动匹配和标题、年份证据一致的自动匹配零搜索请求；
+  /// 自动匹配证据较弱时交给 [TmdbIdentityService.match] 重验。命中后回写历史行
+  /// （[rememberHistoryIdentity]），让下一次读历史直接复用更新后的身份。
   ///
   /// 匹配不到返回 `null`，调用方保留站点海报，不编造元数据。
   Future<TmdbItem?> historyTmdbItem(
     PlaybackHistory row, {
     bool Function()? isCurrent,
+  }) => _resolveHistoryTmdbItem(row, isCurrent: isCurrent);
+
+  /// 按历史记录自己的来源核对身份，保留用户点中的站源条目和年份。
+  Future<Vod> historyDetailVod(
+    PlaybackHistory row, {
+    required Site? site,
+    SiteService? serviceOverride,
+    required bool Function() isCurrent,
   }) async {
+    final item = await _resolveHistoryTmdbItem(
+      row,
+      forDetail: true,
+      isCurrent: isCurrent,
+    );
+    final saved = Vod(
+      vodId: site == null ? '' : row.vodId,
+      vodName: row.vodName,
+      vodPic: row.vodPic,
+      vodYear: row.vodYear,
+      extra: item == null
+          ? const {}
+          : {'tmdb_id': item.tmdbId, 'media_type': item.mediaType.wireName},
+    );
+    if (item == null ||
+        site == null ||
+        site.type != SiteType.jsonApiBase64Ext ||
+        !(row.vodId.startsWith('https://') ||
+            row.vodId.startsWith('http://')) ||
+        parsePanShareLink(row.vodId).isUnknown) {
+      return saved;
+    }
+    return _checkHistoryShare(
+      saved,
+      item,
+      site,
+      serviceOverride ?? _siteService,
+      isCurrent,
+    );
+  }
+
+  Future<Vod> _checkHistoryShare(
+    Vod saved,
+    TmdbItem expected,
+    Site site,
+    SiteService? service,
+    bool Function() isCurrent,
+  ) async {
+    final fallback = Vod(
+      vodId: '',
+      vodName: saved.vodName,
+      vodPic: saved.vodPic,
+      vodYear: saved.vodYear,
+      verifiedHistoryIdentity: expected.identity,
+      extra: saved.extra,
+    );
+    bool live() => !_disposed && isCurrent();
+    if (service == null || !live()) return fallback;
+    try {
+      final response = await service.detail(site, saved.vodId, isCurrent: live);
+      if (!live()) return fallback;
+      if (response.value.list.length == 1 &&
+          historyShareMatchesWork(
+            response.value.list.single,
+            saved,
+            expected,
+          )) {
+        return _CheckedHistoryShare(saved, expected, response);
+      }
+      if (site.searchable) {
+        // 共享搜索缓存按 siteKey 标记，不足以区分两个配置里的同名站点。
+        final title = expected.title.trim().isEmpty
+            ? saved.vodName
+            : expected.title;
+        final result = await service.search(
+          site,
+          keyword: cleanTitle(title),
+          cache: false,
+        );
+        if (!live()) return fallback;
+        final directory = historyShareDirectory(
+          result.value.list,
+          saved,
+          expected,
+        );
+        if (directory != null) {
+          log.info(
+            'event=history_share_detail target=work_directory tmdbId=${expected.tmdbId}',
+            scope: 'history',
+          );
+          return RecoveredHistoryDirectory(directory, saved, expected);
+        }
+      }
+    } catch (_) {
+      // 不能核实的分享链接不能拼到已确认的作品上，仍保留作品的换源入口。
+    }
+    if (live()) {
+      log.info(
+        'event=history_share_detail target=metadata_only tmdbId=${expected.tmdbId}',
+        scope: 'history',
+      );
+    }
+    return fallback;
+  }
+
+  Future<TmdbItem?> _resolveHistoryTmdbItem(
+    PlaybackHistory row, {
+    bool forDetail = false,
+    bool Function()? isCurrent,
+  }) async {
+    if (_disposed || !(isCurrent?.call() ?? true) || row.vodId.trim().isEmpty) {
+      return null;
+    }
+    TmdbItem? savedItem() => row.hasTmdbIdentity
+        ? TmdbItem(
+            tmdbId: row.tmdbId,
+            mediaType: TmdbMediaType.parse(row.mediaType)!,
+            title: row.vodName,
+          )
+        : null;
     final database = _database;
-    if (database == null || row.vodId.trim().isEmpty) return null;
+    if (database == null) return savedItem();
+    PlaybackHistory? latestRow() => database.findHistory(
+      siteKey: row.siteKey,
+      vodId: row.vodId,
+      sourceKey: row.sourceKey,
+      flag: row.flag,
+      episodeId: row.episodeId,
+    );
+    if (forDetail) row = latestRow() ?? row;
     bool current() {
       if (_disposed || !(isCurrent?.call() ?? true)) return false;
-      final latest = database.findHistory(
-        siteKey: row.siteKey,
-        vodId: row.vodId,
-        sourceKey: row.sourceKey,
-        flag: row.flag,
-        episodeId: row.episodeId,
-      );
+      final latest = latestRow();
       // UI尚未重建时generation可能没变，数据库中的新身份仍必须优先。
       return latest == null ||
           (latest.tmdbId == row.tmdbId && latest.mediaType == row.mediaType);
@@ -5165,6 +5790,7 @@ class AppState extends ChangeNotifier
             .firstOrNull
             ?.name ??
         '';
+    final mediaType = TmdbMediaType.parse(row.mediaType);
     TmdbItem? item;
     try {
       item = store
@@ -5177,37 +5803,49 @@ class AppState extends ChangeNotifier
     } catch (_) {
       // 读匹配表失败时仍可按标题解析。
     }
-    if (item == null) {
-      try {
-        final outcome =
-            await TmdbIdentityService(
-              config: () => tmdbConfig,
-              service: _tmdbService,
-              store: store,
-            ).match(
-              TmdbMatchRequest(
-                siteKey: row.siteKey,
-                vodId: row.vodId,
-                sourceTitle: row.vodName,
-                siteName: siteName,
-                vodName: row.vodName,
-                vodYear: row.vodYear,
-                expectedMediaType: TmdbMediaType.parse(row.mediaType),
-              ),
-              isCurrent: current,
-            );
-        item = outcome.item;
-      } catch (_) {
+    item ??= savedItem();
+    // 首次匹配留给详情页自身的加载链，不阻塞打开没有旧匹配的记录。
+    if (forDetail && item == null) return null;
+    try {
+      final outcome =
+          await TmdbIdentityService(
+            config: () => tmdbConfig,
+            service: _tmdbService,
+            store: store,
+          ).match(
+            TmdbMatchRequest(
+              siteKey: row.siteKey,
+              vodId: row.vodId,
+              sourceTitle: row.vodName,
+              siteName: siteName,
+              vodName: row.vodName,
+              vodYear: row.vodYear,
+              expectedMediaType: mediaType,
+            ),
+            isCurrent: current,
+            revalidateAutomaticCache: true,
+          );
+      final result = outcome.result;
+      if (result is TmdbMatchMiss &&
+          (result.reason == TmdbMissReason.noCandidates ||
+              result.reason == TmdbMissReason.ambiguous)) {
         return null;
       }
+      item = outcome.item ?? item;
+    } on TmdbCancelledException {
+      return null;
+    } catch (_) {
+      // 服务暂不可用时，保留历史或匹配表中的身份。
     }
     if (item == null || !current()) return null;
-    rememberHistoryIdentity(
-      siteKey: row.siteKey,
-      vodId: row.vodId,
-      item: item,
-      sourceKey: row.sourceKey,
-    );
+    if (!isHistoryReadOnly(row)) {
+      rememberHistoryIdentity(
+        siteKey: row.siteKey,
+        vodId: row.vodId,
+        item: item,
+        sourceKey: row.sourceKey,
+      );
+    }
     return item;
   }
 
@@ -5245,25 +5883,31 @@ class AppState extends ChangeNotifier
 
   /// 切换配置后重建 TMDB 服务，使 `config_id` 隔离生效（`02` §14 Q2）。
   void _resetTmdbServices() {
+    _resetTmdbAutoRoutes();
     _tmdbIdentityService = null;
     _tmdbSeasonService = null;
     _tmdbEnrichmentService = null;
     _followingAirTimeService = null;
+    _calendarDiscoveryService?.clearCache();
     _tmdbState?.clear();
     _tmdbState = null;
   }
 
   /// 保存 TMDB 设置（修改即生效；原子写，`03` §5.5）。
   Future<bool> saveTmdbConfig(TmdbConfig config) async {
+    _resetTmdbAutoRoutes();
     final safeConfig = config.userSettings;
     final saved = await _tmdbConfigStore.save(safeConfig);
     if (saved) {
       _tmdbConfigRevision++;
+      _calendarDiscoveryService?.clearCache();
       log.info(
         'TMDB 设置已更新 enabled=${safeConfig.enabled} ready=${safeConfig.isReady} '
         'lang=${safeConfig.language} '
         'keyConfigured=${safeConfig.apiKey.isNotEmpty} '
-        'tokenConfigured=${safeConfig.accessToken.isNotEmpty}',
+        'tokenConfigured=${safeConfig.accessToken.isNotEmpty} '
+        'omdbKeyConfigured=${safeConfig.omdbApiKey.isNotEmpty} '
+        'mdblistKeyConfigured=${safeConfig.mdblistApiKey.isNotEmpty}',
         scope: 'tmdb',
       );
     } else {
@@ -5801,7 +6445,11 @@ class AppState extends ChangeNotifier
   /// 导入配置（URL / 文件路径 / JSON 文本）。
   ///
   /// 失败时**不覆盖**已有配置（§7.4.1、§7.5），并保留可定位错误。
-  Future<bool> importConfig(String input, {String? displayName}) async {
+  Future<bool> importConfig(
+    String input, {
+    String? displayName,
+    List<String> backupAddresses = const [],
+  }) async {
     _configPhase = LoadPhase.loading;
     _lastError = null;
     _importDiagnosticsSummary = null;
@@ -5815,19 +6463,31 @@ class AppState extends ChangeNotifier
       final mutationEpoch = ++_configMutationEpoch;
       // 这里**不再**做 Node 运行时门禁：缺 Node 只影响猫源 bundle，由
       // `ConfigImportService.import` 在猫源分支上单独报 configCatRuntimeMissing。
-      final importService = _importService;
-      final source = ConfigSource.parse(input);
-      var imported = await importService.import(source);
-      var repositoryIndex = 0;
-
-      if (imported.isRepository) {
-        // §7.4.2：默认第一项；切换条目时保留各条目独立配置记录。
-        log.info(
-          '导入配置仓库 entries=${imported.repositoryEntries.length} '
-          'origin=${redactUrl(imported.origin)}',
+      final normalizedBackups = normalizeConfigBackupAddresses(
+        input,
+        backupAddresses,
+      );
+      final _ConfigFetchResult fetched;
+      try {
+        fetched = await _fetchConfigWithFailover(
+          primary: input,
+          backups: normalizedBackups,
+          isCurrent: () => mutationEpoch == _configMutationEpoch,
         );
-        imported = await importService.expandRepository(imported);
+      } on _ConfigFetchCancelled {
+        throw _staleConfigMutation();
       }
+      final imported = fetched.imported;
+      const repositoryIndex = 0;
+      if (fetched.fromRepository) {
+        // §7.4.2：默认第一项；切换条目时保留各条目独立配置记录。
+        log.info('导入配置仓库 origin=${redactUrl(fetched.attemptedAddress)}');
+      }
+      final nextBackups = configBackupsAfterAddressSwitch(
+        currentPrimary: input,
+        backups: normalizedBackups,
+        nextPrimary: imported.origin,
+      );
 
       final config = imported.config;
       if (config == null) {
@@ -5851,7 +6511,10 @@ class AppState extends ChangeNotifier
       // 选当前站点时会按**记录 id** 取本配置的手动顺序/屏蔽集合（`siteListScopeKey`），
       // 记录还停在上一份时就会读到别人的屏蔽——表现为「刚导入的配置里，被屏蔽站点
       // 被选成当前站点」，而且本次会话不会自愈。
-      final name = displayName ?? config.name ?? source.displayName;
+      final name =
+          displayName ??
+          config.name ??
+          _configAddressDisplayName(fetched.attemptedAddress);
       final importSourceKey = LocalSourceKey.of(imported.origin);
       final recordId = _database?.saveConfig(
         name: name,
@@ -5862,6 +6525,7 @@ class AppState extends ChangeNotifier
         repositoryEntries: imported.repositoryEntries,
         siteCount: config.sites.length,
         liveCount: config.lives.length,
+        backupUrls: nextBackups,
         makeActive: true,
         // 本机源的身份必须在导入时就写进去：历史行一直按 `local|<origin>`
         // 记录来源，配置这边不带身份就永远查不到「这条记录属于哪份配置」，
@@ -5871,6 +6535,7 @@ class AppState extends ChangeNotifier
       );
       if (recordId != null) {
         _database!.saveConfigSites(recordId, config.sites);
+        _database!.markConfigUsed(recordId);
         _configs = _database!.listConfigs();
         _activeRecord = _database!.activeConfig();
         // 导入即切换（`makeActive: true`）也是「用户显式选了这个源」。不记的话，
@@ -5878,6 +6543,7 @@ class AppState extends ChangeNotifier
         final active = _activeRecord;
         if (active != null) _rememberLastConfig(active);
       }
+      _collectImportedAdRuleCandidates(config, name, imported.origin);
       _acceptImportedTmdbCredential(
         imported,
         recordId ?? _activeRecord?.id ?? 0,
@@ -5966,9 +6632,29 @@ class AppState extends ChangeNotifier
     }
     try {
       final selectionEpoch = ++_configSelectionEpoch;
-      final target = configRecordById(id);
+      final target = database
+          .listConfigs()
+          .where((r) => r.id == id)
+          .firstOrNull;
       final targetKey = target == null ? '' : sourceKeyOfRecord(target);
       final requestEpoch = _androidExecutionRequestEpochs[targetKey] ?? 0;
+      final placeholder =
+          target?.contentType == webDavSubscriptionContentType &&
+          target!.json.isEmpty;
+      if (placeholder) {
+        if (!await refreshConfigRecord(id)) return false;
+        if (_disposed ||
+            !identical(database, _database) ||
+            selectionEpoch != _configSelectionEpoch) {
+          return false;
+        }
+        final refreshed = database
+            .listConfigs()
+            .where((r) => r.id == id)
+            .firstOrNull;
+        if (refreshed == null || refreshed.json.isEmpty) return false;
+        parseConfigRecord(refreshed.json);
+      }
       if (target != null &&
           target.bridgeTransport.trim() == androidManagedBridgeTransport) {
         // 管理型记录的 `origin` 是上次连接时的本机转发端口，重启/断连后必然
@@ -5979,7 +6665,9 @@ class AppState extends ChangeNotifier
       if (target != null && androidExecutionForRecord(target) != null) {
         await refreshAndroidConfigExecution(id);
       }
-      if (selectionEpoch != _configSelectionEpoch ||
+      if (_disposed ||
+          !identical(database, _database) ||
+          selectionEpoch != _configSelectionEpoch ||
           requestEpoch != (_androidExecutionRequestEpochs[targetKey] ?? 0)) {
         return false;
       }
@@ -6000,6 +6688,7 @@ class AppState extends ChangeNotifier
       if (mutationEpoch != _configMutationEpoch) throw _staleConfigMutation();
       _clearRestoredConfigSourceWarning();
       _config = reserved ?? parseConfigRecord(record.json);
+      _collectImportedAdRuleCandidates(_config!, record.name, record.origin);
       _attachSiteService();
       _detailRunId++;
       _homeResult = null;
@@ -6015,6 +6704,9 @@ class AppState extends ChangeNotifier
       // 用户显式切换成功 = 「这次用的就是它」：只有这里（以及导入成功路径，
       // 它最终也会走激活）才更新记忆，自动接入之类的后台动作不写，否则一次
       // 探测失败就会把用户的真实选择覆盖成别的源。
+      database.markConfigUsed(id);
+      _configs = database.listConfigs();
+      _activeRecord = database.activeConfig();
       _rememberLastConfig(record);
       log.info('切换配置：${record.name} cat=${reserved != null}', scope: 'config');
       notifyListeners();
@@ -6066,6 +6758,7 @@ class AppState extends ChangeNotifier
     int id, {
     required String name,
     required String origin,
+    List<String>? backupUrls,
   }) async {
     final database = _database;
     if (database == null) {
@@ -6083,6 +6776,10 @@ class AppState extends ChangeNotifier
     }
     final trimmedName = name.trim();
     final trimmedOrigin = origin.trim();
+    final requestedBackups = normalizeConfigBackupAddresses(
+      trimmedOrigin,
+      backupUrls ?? record.backupUrls,
+    );
     _lastError = null;
 
     final isBridge = record.bridgeInterfaceKey.trim().isNotEmpty;
@@ -6108,37 +6805,51 @@ class AppState extends ChangeNotifier
     final nextName = trimmedName.isEmpty ? record.name : trimmedName;
     final mutationEpoch = ++_configMutationEpoch;
     if (trimmedOrigin == record.origin.trim()) {
-      database.updateConfigIdentity(id, name: nextName);
+      database.updateConfigIdentity(
+        id,
+        name: nextName,
+        backupUrls: requestedBackups,
+      );
       _configs = database.listConfigs();
       if (_activeRecord?.id == id) _activeRecord = database.activeConfig();
       notifyListeners();
       return true;
     }
 
-    // 地址变了：先验证，验证通过才动库。
-    final imported = await _fetchConfigForRefresh(trimmedOrigin);
-    if (imported == null) return false;
+    // 地址变了：先验证（主地址失败时按备用地址回退），验证通过才动库。
+    final fetched = await _fetchConfigForRefresh(
+      trimmedOrigin,
+      backupAddresses: requestedBackups,
+    );
+    if (fetched == null) return false;
     if (mutationEpoch != _configMutationEpoch) {
       _lastError = _staleConfigMutation();
       _notifyIfAlive();
       return false;
     }
+    final imported = fetched.imported;
     final config = imported.config;
     if (config == null) {
       _lastError = AppError(
         AppErrorKind.configInvalid,
         '新地址没有可用配置',
-        detail: redactUrl(trimmedOrigin),
+        detail: redactUrl(fetched.attemptedAddress),
       );
       _notifyIfAlive();
       return false;
     }
     final sourceKey = LocalSourceKey.of(imported.origin);
+    final nextBackups = configBackupsAfterAddressSwitch(
+      currentPrimary: trimmedOrigin,
+      backups: requestedBackups,
+      nextPrimary: imported.origin,
+    );
     database.updateConfigIdentity(
       id,
       name: nextName,
       origin: imported.origin,
       sourceKey: sourceKey,
+      backupUrls: nextBackups,
     );
     database.refreshConfigContent(
       id,
@@ -6148,12 +6859,14 @@ class AppState extends ChangeNotifier
       contentType: imported.contentType,
       origin: imported.origin,
       sourceKey: sourceKey,
+      backupUrls: nextBackups,
       etag: imported.etag,
       lastModified: imported.lastModified,
     );
     database.saveConfigSites(id, config.sites);
     _configs = database.listConfigs();
     _activeRecord = database.activeConfig();
+    _collectImportedAdRuleCandidates(config, nextName, imported.origin);
     if (_activeRecord?.id == id) {
       _rememberLastConfig(_activeRecord!);
       _acceptImportedTmdbCredential(imported, id, sourceKey);
@@ -6163,17 +6876,122 @@ class AppState extends ChangeNotifier
     return true;
   }
 
-  /// 重新拉取一条配置的内容（不落库）。失败时把错误写进 [lastError] 并返回 null。
-  Future<ImportedConfig?> _fetchConfigForRefresh(String input) async {
+  String _configAddressDisplayName(String address) {
     try {
-      final source = ConfigSource.parse(input);
-      var imported = await _importService.import(source);
-      if (imported.isRepository) {
-        // 与导入路径一致：仓库默认用第一项（§7.4.2）。
-        imported = await _importService.expandRepository(imported);
+      return ConfigSource.parse(address).displayName;
+    } on AppError {
+      return redactUrl(address);
+    }
+  }
+
+  /// 拉取单个候选地址：解析 + 抓取 + 默认仓库展开（不写库）。
+  Future<_ConfigFetchResult> _fetchSingleConfigAddress(
+    String address, {
+    ConfigValidators? validators,
+    int repositoryIndex = 0,
+  }) async {
+    final source = ConfigSource.parse(address);
+    var imported = await _importService.import(source, validators: validators);
+    final fromRepository = imported.isRepository;
+    if (!imported.notModified && fromRepository) {
+      // §7.4.2：默认第一项；仓库记录按其保存的条目下标展开。
+      imported = await _importService.expandRepository(
+        imported,
+        index: repositoryIndex,
+      );
+    }
+    return _ConfigFetchResult(
+      imported: imported,
+      attemptedAddress: address,
+      failoverUsed: false,
+      fromRepository: fromRepository,
+    );
+  }
+
+  /// 依次尝试主地址与全部备用地址，成功即停止，遍历完仍失败则抛出最后错误。
+  ///
+  /// 条件请求校验值只送给原主地址，备用地址使用自己的响应校验值。
+  Future<_ConfigFetchResult> _fetchConfigWithFailover({
+    required String primary,
+    required Iterable<String> backups,
+    ConfigValidators? primaryValidators,
+    int repositoryIndex = 0,
+    bool Function()? isCurrent,
+  }) async {
+    final candidates = configFailoverCandidates(
+      primary: primary,
+      backups: backups,
+    );
+    if (candidates.isEmpty) {
+      throw AppError(AppErrorKind.configInvalid, '配置输入为空');
+    }
+    AppError? lastError;
+    for (var index = 0; index < candidates.length; index++) {
+      if (isCurrent != null && !isCurrent()) {
+        throw const _ConfigFetchCancelled();
       }
-      return imported;
+      final address = candidates[index];
+      try {
+        final result = await _fetchSingleConfigAddress(
+          address,
+          validators: index == 0 ? primaryValidators : null,
+          repositoryIndex: repositoryIndex,
+        );
+        if (index > 0) {
+          log.info(
+            '配置主地址失败，已回退备用地址：'
+            '${redactUrl(candidates.first)} → ${redactUrl(address)}',
+            scope: 'config',
+          );
+        }
+        return _ConfigFetchResult(
+          imported: result.imported,
+          attemptedAddress: address,
+          failoverUsed: index > 0,
+          fromRepository: result.fromRepository,
+        );
+      } catch (error) {
+        if (isCurrent != null && !isCurrent()) {
+          throw const _ConfigFetchCancelled();
+        }
+        final failure = error is AppError
+            ? error
+            : AppError(AppErrorKind.unknown, '$error', cause: error);
+        lastError = failure;
+        if (index + 1 < candidates.length) {
+          log.warning(
+            '配置地址拉取失败，尝试下一个地址（${index + 1}/${candidates.length}）：'
+            '${redactUrl(address)}（${failure.logLine}）',
+            scope: 'config',
+          );
+        }
+      }
+    }
+    throw lastError ?? AppError(AppErrorKind.configInvalid, '没有可用的配置地址');
+  }
+
+  /// 重新拉取一条配置的内容（不落库）。失败时把错误写进 [lastError] 并返回 null。
+  Future<_ConfigFetchResult?> _fetchConfigForRefresh(
+    String input, {
+    List<String> backupAddresses = const [],
+    bool Function()? isCurrent,
+    ConfigValidators? primaryValidators,
+    int repositoryIndex = 0,
+  }) async {
+    try {
+      final result = await _fetchConfigWithFailover(
+        primary: input,
+        backups: backupAddresses,
+        primaryValidators: primaryValidators,
+        repositoryIndex: repositoryIndex,
+        isCurrent: isCurrent,
+      );
+      if (isCurrent != null && !isCurrent()) return null;
+      return result;
+    } on _ConfigFetchCancelled {
+      return null;
     } catch (error) {
+      if (isCurrent != null && !isCurrent()) return null;
       _lastError = error is AppError
           ? error
           : AppError(AppErrorKind.unknown, '$error', cause: error);
@@ -6203,6 +7021,28 @@ class AppState extends ChangeNotifier
     }
     _lastError = null;
     final mutationEpoch = ++_configMutationEpoch;
+    final placeholder =
+        record.contentType == webDavSubscriptionContentType &&
+        record.json.isEmpty;
+    final selectionEpoch = _configSelectionEpoch;
+    bool isCurrent() {
+      if (_disposed ||
+          !identical(database, _database) ||
+          mutationEpoch != _configMutationEpoch) {
+        return false;
+      }
+      if (!placeholder) return true;
+      if (selectionEpoch != _configSelectionEpoch) return false;
+      final current = database
+          .listConfigs()
+          .where((r) => r.id == id)
+          .firstOrNull;
+      return current != null &&
+          current.origin == record.origin &&
+          current.sourceKey == record.sourceKey &&
+          current.json.isEmpty &&
+          current.contentType == webDavSubscriptionContentType;
+    }
 
     final interfaceKey = record.bridgeInterfaceKey.trim();
     if (interfaceKey.isNotEmpty || record.contentType == 'android-t4-gateway') {
@@ -6268,23 +7108,42 @@ class AppState extends ChangeNotifier
       return true;
     }
 
-    final imported = await _fetchConfigForRefresh(record.origin);
-    if (imported == null) return false;
+    final fetched = await _fetchConfigForRefresh(
+      record.origin,
+      backupAddresses: record.backupUrls,
+      isCurrent: placeholder ? isCurrent : null,
+    );
+    if (placeholder && !isCurrent()) return false;
+    if (fetched == null) return false;
+    if (_disposed || !identical(database, _database)) return false;
     if (mutationEpoch != _configMutationEpoch) {
       _lastError = _staleConfigMutation();
       _notifyIfAlive();
       return false;
     }
+    final imported = fetched.imported;
     final config = imported.config;
     if (config == null) {
       _lastError = AppError(
         AppErrorKind.configInvalid,
         '来源没有可用配置',
-        detail: redactUrl(record.origin),
+        detail: redactUrl(fetched.attemptedAddress),
       );
       _notifyIfAlive();
       return false;
     }
+    final nextBackups = configBackupsAfterAddressSwitch(
+      currentPrimary: record.origin,
+      backups: record.backupUrls,
+      nextPrimary: imported.origin,
+    );
+    // 备用地址切换必须保住原播放源身份，否则按源过滤的历史记录会在用户
+    // 无感知的自动回退后变成「其他来源」。与安卓版保持 interfaceKey 不变同义。
+    final sourceKey = fetched.failoverUsed || imported.origin == record.origin
+        ? (record.sourceKey.trim().isNotEmpty
+              ? record.sourceKey.trim()
+              : LocalSourceKey.of(record.origin))
+        : LocalSourceKey.of(imported.origin);
     database.refreshConfigContent(
       id,
       json: config.toJson(),
@@ -6292,7 +7151,8 @@ class AppState extends ChangeNotifier
       liveCount: config.lives.length,
       contentType: imported.contentType,
       origin: imported.origin,
-      sourceKey: LocalSourceKey.of(imported.origin),
+      sourceKey: sourceKey,
+      backupUrls: nextBackups,
       etag: imported.etag,
       lastModified: imported.lastModified,
     );
@@ -6311,6 +7171,7 @@ class AppState extends ChangeNotifier
         return false;
       }
     }
+    _collectImportedAdRuleCandidates(config, record.name, imported.origin);
     if (_activeRecord?.id == id) {
       final active = _activeRecord!;
       _acceptImportedTmdbCredential(
@@ -6710,6 +7571,11 @@ class AppState extends ChangeNotifier
     try {
       final database = _database;
       if (database == null || _disposed) return;
+      final epoch = _configMutationEpoch;
+      bool isCurrent() =>
+          !_disposed &&
+          identical(database, _database) &&
+          epoch == _configMutationEpoch;
       final targets = [
         for (final record in database.listConfigs())
           if (_isStartupRefreshTarget(record)) record,
@@ -6721,7 +7587,7 @@ class AppState extends ChangeNotifier
       var failed = 0;
       var skipped = 0;
       for (final record in targets) {
-        if (_disposed) return;
+        if (!isCurrent()) return;
         switch (await _refreshConfigInBackground(record)) {
           case _ConfigRefreshOutcome.changed:
             changed++;
@@ -6734,7 +7600,7 @@ class AppState extends ChangeNotifier
         }
       }
       // 检查时间/失败原因都落在库里，界面要能看见：统一刷新一次列表再通知。
-      if (_disposed) return;
+      if (!isCurrent()) return;
       _configs = database.listConfigs();
       _activeRecord = database.activeConfig();
       _notifyIfAlive();
@@ -6786,16 +7652,29 @@ class AppState extends ChangeNotifier
     final database = _database;
     if (database == null) return _ConfigRefreshOutcome.failed;
     final epoch = _configMutationEpoch;
+    bool isCurrent() =>
+        !_disposed &&
+        identical(database, _database) &&
+        epoch == _configMutationEpoch;
     try {
-      final source = ConfigSource.parse(record.origin);
-      var imported = await _importService.import(
-        source,
-        validators: ConfigValidators(
+      final fetched = await _fetchConfigWithFailover(
+        primary: record.origin,
+        backups: record.backupUrls,
+        primaryValidators: ConfigValidators(
           etag: record.etag,
           lastModified: record.lastModified,
         ),
+        repositoryIndex: record.repositoryIndex ?? 0,
+        isCurrent: isCurrent,
       );
+      if (!isCurrent()) return _ConfigRefreshOutcome.skipped;
+      final imported = fetched.imported;
       if (imported.notModified) {
+        _collectImportedAdRuleCandidates(
+          parseConfigRecord(record.json),
+          record.name,
+          record.origin,
+        );
         database.markConfigChecked(
           record.id,
           etag: imported.etag.isEmpty ? null : imported.etag,
@@ -6805,14 +7684,7 @@ class AppState extends ChangeNotifier
         );
         return _ConfigRefreshOutcome.unchanged;
       }
-      final fromRepository = imported.isRepository;
-      if (fromRepository) {
-        // 仓库记录要展开的是用户当初选的那一条，不是「永远第一项」。
-        imported = await _importService.expandRepository(
-          imported,
-          index: record.repositoryIndex ?? 0,
-        );
-      }
+      final fromRepository = fetched.fromRepository;
       // 仓库记录的 origin 是**仓库**地址，而展开后的校验值属于**条目**地址；
       // 存回去等于下一轮拿条目 ETag 去问仓库，永远对不上。仓库记录只靠摘要判断。
       final etag = fromRepository ? '' : imported.etag;
@@ -6822,16 +7694,39 @@ class AppState extends ChangeNotifier
         throw AppError(
           AppErrorKind.configInvalid,
           '来源没有可用配置',
-          detail: redactUrl(record.origin),
+          detail: redactUrl(fetched.attemptedAddress),
         );
       }
       final hash = configRecordContentHash(config.toJson());
+      final nextBackups = configBackupsAfterAddressSwitch(
+        currentPrimary: record.origin,
+        backups: record.backupUrls,
+        nextPrimary: imported.origin,
+      );
+      final nextSourceKey = fetched.failoverUsed || imported.origin == record.origin
+          ? (record.sourceKey.trim().isNotEmpty
+                ? record.sourceKey.trim()
+                : LocalSourceKey.of(record.origin))
+          : LocalSourceKey.of(imported.origin);
       if (hash == record.contentHash) {
+        _collectImportedAdRuleCandidates(config, record.name, imported.origin);
+        if (fetched.failoverUsed) {
+          database.updateConfigIdentity(
+            record.id,
+            name: record.name,
+            origin: imported.origin,
+            sourceKey: nextSourceKey,
+            backupUrls: nextBackups,
+          );
+        }
         // 服务端没给校验值也能增量：内容摘要是最终判据。
+        // 备用地址命中时 etag/lastModified 属于新主地址，必须允许清空旧值。
         database.markConfigChecked(
           record.id,
-          etag: etag.isEmpty ? null : etag,
-          lastModified: lastModified.isEmpty ? null : lastModified,
+          etag: fetched.failoverUsed ? etag : (etag.isEmpty ? null : etag),
+          lastModified: fetched.failoverUsed
+              ? lastModified
+              : (lastModified.isEmpty ? null : lastModified),
           contentHash: hash,
         );
         return _ConfigRefreshOutcome.unchanged;
@@ -6847,11 +7742,13 @@ class AppState extends ChangeNotifier
         liveCount: config.lives.length,
         contentType: imported.contentType,
         origin: imported.origin,
-        sourceKey: LocalSourceKey.of(imported.origin),
+        sourceKey: nextSourceKey,
+        backupUrls: nextBackups,
         etag: etag,
         lastModified: lastModified,
       );
       database.saveConfigSites(record.id, config.sites);
+      _collectImportedAdRuleCandidates(config, record.name, imported.origin);
       if (_activeRecord?.id == record.id) {
         if (_userStillOnStartupHome) {
           await _reloadActiveConfigContent(
@@ -6870,10 +7767,14 @@ class AppState extends ChangeNotifier
         }
       }
       return _ConfigRefreshOutcome.changed;
+    } on _ConfigFetchCancelled {
+      return _ConfigRefreshOutcome.skipped;
     } on AppError catch (error) {
+      if (!isCurrent()) return _ConfigRefreshOutcome.skipped;
       _recordConfigCheckFailure(database, record, error);
       return _ConfigRefreshOutcome.failed;
     } catch (error) {
+      if (!isCurrent()) return _ConfigRefreshOutcome.skipped;
       _recordConfigCheckFailure(database, record, error);
       return _ConfigRefreshOutcome.failed;
     }
@@ -7143,6 +8044,7 @@ class AppState extends ChangeNotifier
       final record = _activeRecord;
       if (record != null && record.json.isNotEmpty) {
         _config = parseConfigRecord(record.json);
+        _collectImportedAdRuleCandidates(_config!, record.name, record.origin);
         _attachSiteService();
         _detailRunId++;
         _detailResult = null;
@@ -7412,15 +8314,116 @@ class AppState extends ChangeNotifier
     if (current()) _notifyIfAlive();
   }
 
+  /// 静默按站刷新首页（对齐 Android `6bd82bf27`）：
+  ///
+  /// 不切回加载态、失败时保留当前首页与分类状态；仅在成功刷新时替换首页结果
+  /// 并清空已缓存分类分页。本地 WebHome 站点跳过。
+  Future<bool> refreshHomeSilent(Site site) async {
+    final service = _siteService;
+    final config = effectiveConfig;
+    if (_disposed ||
+        webHomeKeyOfSite(site) != null ||
+        service == null ||
+        !identical(selectedSite, site) ||
+        _contentPhase == LoadPhase.loading ||
+        refreshingHome) {
+      return false;
+    }
+    final categoryRun = _categoryRunId;
+    final runId = ++_homeRunId;
+    _silentHomeRun = runId;
+    _notifyIfAlive();
+    bool current() =>
+        !_disposed &&
+        runId == _homeRunId &&
+        categoryRun == _categoryRunId &&
+        identical(service, _siteService) &&
+        identical(effectiveConfig, config) &&
+        identical(selectedSite, site);
+    try {
+      await _waitForPythonSite(site, service: service);
+      if (!current()) return false;
+      final outcome = await service.home(site);
+      if (!current()) return false;
+      // 先取首分类，避免首页无推荐时短暂显示空网格，或分类请求失败丢失旧页。
+      final first = outcome.value.list.isEmpty
+          ? outcome.value.classes.firstOrNull
+          : null;
+      final category = first == null
+          ? null
+          : (await service.category(site, typeId: first.typeId)).value;
+      if (!current()) return false;
+      _homeResult = outcome.value;
+      _categoryResult = category;
+      _selectedTypeId = first?.typeId;
+      _categoryFilters = const {};
+      _resetCategoryPaging();
+      if (category != null) _categoryHasMore = _hasNextPage(category);
+      _contentPhase = LoadPhase.ready;
+      _lastError = null;
+      log.info(
+        '静默刷新首页成功 site=${site.key} class=${outcome.value.classes.length} '
+        'list=${outcome.value.list.length} '
+        'elapsed=${outcome.latency.inMilliseconds}ms',
+        scope: 'site',
+      );
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      final failure = error is AppError
+          ? error
+          : AppError(AppErrorKind.unknown, '$error', cause: error);
+      log.warning(
+        '静默刷新首页失败（保留现有内容）site=${site.key} ${failure.logLine}',
+        scope: 'site',
+      );
+      return false;
+    } finally {
+      if (_silentHomeRun == runId) {
+        _silentHomeRun = null;
+        _notifyIfAlive();
+      }
+    }
+  }
+
   /// 作废分类分页状态（换站点 / 换配置 / 回首页时调用）。
   ///
   /// 递增运行号是必须的：不递增时，「上一个分类下一页」的迟到响应仍会被判定为
   /// 当前请求，把旧列表写回 [_categoryResult]（用户在别的站点上看到旧站点的片单）。
   void _resetCategoryPaging() {
+    _cancelCategoryRequests();
     _categoryRunId++;
+    _categoryLoadGeneration++;
     _categoryPage = 1;
     _categoryHasMore = false;
     _categoryLoadingMore = false;
+    _categoryAppendError = null;
+  }
+
+  void _cancelCategoryRequests({String reason = '分类请求已取消'}) {
+    final loadCancel = _categoryLoadCancel;
+    _categoryLoadCancel = null;
+    loadCancel?.cancel(AppError(AppErrorKind.siteCancelled, reason));
+    final moreCancel = _categoryLoadMoreCancel;
+    _categoryLoadMoreCancel = null;
+    moreCancel?.cancel(AppError(AppErrorKind.siteCancelled, reason));
+  }
+
+  /// 取消在途的分类下一页预载（例如进入详情页时让出单并发 sidecar 通道）。
+  ///
+  /// 与 [_resetCategoryPaging] 的差异：不清空已加载列表、不关闭 [categoryHasMore]、
+  /// 也不写入 [categoryAppendError]，用户回到列表继续滚动时可无缝接着预载同一页。
+  void cancelCategoryPrefetch({
+    String reason = '分类预载已取消',
+    bool notify = true,
+  }) {
+    final moreCancel = _categoryLoadMoreCancel;
+    _categoryLoadMoreCancel = null;
+    moreCancel?.cancel(AppError(AppErrorKind.siteCancelled, reason));
+    if (_categoryLoadingMore) {
+      _categoryLoadingMore = false;
+      if (notify) _notifyIfAlive();
+    }
   }
 
   /// 显式保存/清除账号后刷新「当前选中的分类」。
@@ -7468,7 +8471,9 @@ class AppState extends ChangeNotifier
     final service = _siteService;
     final site = _selectedSite;
     if (service == null || site == null) return;
+    _cancelCategoryRequests(reason: '分类已切换');
     final runId = ++_categoryRunId;
+    _categoryLoadGeneration++;
     await _waitForPythonSite(site, service: service);
     if (_disposed || runId != _categoryRunId) return;
     final effective = filters ?? _categoryFilters;
@@ -7479,17 +8484,23 @@ class AppState extends ChangeNotifier
     _categoryPage = page;
     _categoryHasMore = false;
     _categoryLoadingMore = false;
+    _categoryAppendError = null;
     _contentPhase = LoadPhase.loading;
     _lastError = null;
     _notifyIfAlive();
+    final cancellation = RequestCancellation();
+    _categoryLoadCancel = cancellation;
     try {
       final outcome = await service.category(
         site,
         typeId: typeId,
         page: page,
         filters: effective,
+        cancellation: cancellation,
       );
-      if (runId != _categoryRunId) return;
+      if (_disposed || runId != _categoryRunId || cancellation.isCancelled) {
+        return;
+      }
       _categoryResult = outcome.value;
       _categoryPage = page;
       _categoryHasMore = _hasNextPage(outcome.value);
@@ -7503,16 +8514,23 @@ class AppState extends ChangeNotifier
         scope: 'site',
       );
     } catch (error) {
-      if (runId != _categoryRunId) return;
+      if (_disposed || runId != _categoryRunId || cancellation.isCancelled) {
+        return;
+      }
       final failure = error is AppError
           ? error
           : AppError(AppErrorKind.unknown, '$error', cause: error);
+      if (failure.kind == AppErrorKind.siteCancelled) return;
       _lastError = failure;
       _contentPhase = LoadPhase.failed;
       log.error(
         '分类加载失败 site=${site.key} t=$typeId ${failure.logLine}',
         scope: 'site',
       );
+    } finally {
+      if (identical(_categoryLoadCancel, cancellation)) {
+        _categoryLoadCancel = null;
+      }
     }
     _notifyIfAlive();
   }
@@ -7524,10 +8542,17 @@ class AppState extends ChangeNotifier
   /// - 不加 `_contentPhase = loading`（那是页面级骨架屏），而是置
   ///   [categoryLoadingMore]，避免滚到底时整个网格闪成空白；
   /// - 失败**不写入** `lastError`（不把已经看得见的列表换成错误横幅），
-  ///   只记日志并把 `categoryHasMore` 收矮，避免滚动到底反复重试。
-  Future<void> loadMoreCategory() async {
+  ///   只记日志并记录 [categoryAppendError]：自动滚动/预载不再反复重试，
+  ///   但保留 [categoryHasMore] 供用户手动通过 [retryLoadMoreCategory] 重试。
+  Future<void> loadMoreCategory() => _loadMoreCategory(retry: false);
+
+  /// 手动重试上一次失败的分类追加页。
+  Future<void> retryLoadMoreCategory() => _loadMoreCategory(retry: true);
+
+  Future<void> _loadMoreCategory({required bool retry}) async {
     if (_categoryLoadingMore || !_categoryHasMore) return;
     if (_contentPhase == LoadPhase.loading) return;
+    if (_categoryAppendError != null && !retry) return;
     final service = _siteService;
     final site = _selectedSite;
     final typeId = _selectedTypeId;
@@ -7537,6 +8562,9 @@ class AppState extends ChangeNotifier
     }
     final runId = _categoryRunId;
     final nextPage = _categoryPage + 1;
+    final cancellation = RequestCancellation();
+    _categoryLoadMoreCancel = cancellation;
+    _categoryAppendError = null;
     _categoryLoadingMore = true;
     notifyListeners();
     try {
@@ -7545,9 +8573,12 @@ class AppState extends ChangeNotifier
         typeId: typeId,
         page: nextPage,
         filters: _categoryFilters,
+        cancellation: cancellation,
       );
       // 切分类 / 换筛选 / 换站点后到达的响应：直接丢弃（不得拼接）。
-      if (runId != _categoryRunId) return;
+      if (_disposed || runId != _categoryRunId || cancellation.isCancelled) {
+        return;
+      }
       final merged = _mergeVods(current.list, outcome.value.list);
       _categoryResult = outcome.value.copyWith(
         list: merged,
@@ -7558,6 +8589,7 @@ class AppState extends ChangeNotifier
             : outcome.value.filters,
       );
       _categoryPage = nextPage;
+      _categoryAppendError = null;
       // 到底的判据：本页为空，或本页没有带来任何**新**条目。后者是站点忽略
       // `pg`（反复回同一页）的唯一可靠信号，不接就会无限循环请求同一页。
       _categoryHasMore =
@@ -7569,15 +8601,25 @@ class AppState extends ChangeNotifier
         scope: 'site',
       );
     } catch (error) {
-      if (runId != _categoryRunId) return;
-      // 追加失败不抛、不报警：把 hasMore 关掉，用户不再反复触发同一页。
-      _categoryHasMore = false;
+      if (_disposed || runId != _categoryRunId || cancellation.isCancelled) {
+        return;
+      }
+      final failure = error is AppError
+          ? error
+          : AppError(AppErrorKind.unknown, '$error', cause: error);
+      if (failure.kind == AppErrorKind.siteCancelled) return;
+      // 追加失败不抛、不写 lastError：记录可重试错误并暂停自动预载，
+      // 避免滚动到底反复重试，也不误报“已经到底啦”。
+      _categoryAppendError = failure;
       log.warning(
-        '分类追加失败 site=${site.key} t=$typeId page=$nextPage $error',
+        '分类追加失败 site=${site.key} t=$typeId page=$nextPage ${failure.logLine}',
         scope: 'site',
       );
     } finally {
-      if (runId == _categoryRunId) {
+      if (identical(_categoryLoadMoreCancel, cancellation)) {
+        _categoryLoadMoreCancel = null;
+      }
+      if (!_disposed && runId == _categoryRunId && !cancellation.isCancelled) {
         _categoryLoadingMore = false;
         _notifyIfAlive();
       }
@@ -7595,6 +8637,19 @@ class AppState extends ChangeNotifier
   /// 因此只信内容：拿到非空列表就先假定还有下一页，真正的终止由追加阶段的
   /// 「页面为空 / 没有新增条目」负责。
   static bool _hasNextPage(SiteResult result) => result.list.isNotEmpty;
+
+  /// 是否允许首屏自动静默补足下一页。
+  ///
+  /// 与 [_hasNextPage] 的差异：后者为了兼容“总是回报 `pagecount = 当前页 + 1`”
+  /// 的站点，只要列表非空就保留手动/滚动加载下一页的机会；但当站点明确回报
+  /// `pagecount == 1` 且当前在首屏（`page == 1`）时，说明该分类就是单页，
+  /// 无需在用户尚未滚动前主动多发一次第 2 页试探请求。
+  bool get categoryAllowsAutoFill {
+    if (!_categoryHasMore || _categoryAppendError != null) return false;
+    final count = _categoryResult?.pageCount;
+    if (count != null && count > 0 && _categoryPage >= count) return false;
+    return true;
+  }
 
   /// 合并两页列表，按 `vod_id` 去重（保序：旧页在前）。
   ///
@@ -8313,7 +9368,18 @@ class AppState extends ChangeNotifier
     final pushNameOverride =
         (vod.extra[pushDisplayNameExtraKey] as String?)?.trim() ?? '';
     if (service == null && !synthetic) return;
+    if (site != null && site.key == _selectedSite?.key) {
+      cancelCategoryPrefetch(reason: '进入详情，暂停分类预载', notify: false);
+    }
+    // 命中站源时只接续刚才那张卡片正在加载的 TMDB 请求；同名不能作为判据。
+    final continuing = !synthetic &&
+        vod.recommendation != null &&
+        _selectedVod?.vodId.isEmpty == true &&
+        identical(_selectedVod?.recommendation, vod.recommendation) &&
+        identical(this.tmdb.vod, _selectedVod) &&
+        this.tmdb.belongsTo('', siteKey: site?.key);
     final runId = ++_detailRunId;
+    if (continuing) _tmdbRunId = runId;
     final captureAllowed = !incognito;
     final activeSourceAtStart = activeSourceKey;
     final originalContext = _playbackContexts.values
@@ -8347,10 +9413,13 @@ class AppState extends ChangeNotifier
     notifyListeners();
     trace.mark(
       'site_prepare_start',
-      fields: 'routerScope=${identical(service?.router, _router) ? 'active' : 'source'} '
+      fields:
+          'routerScope=${identical(service?.router, _router) ? 'active' : 'source'} '
           'preparedBefore=${site != null && service?.router.preparedAvailability(site) != null}',
     );
-    if (site != null) await _waitForPythonSite(site, service: service);
+    if (!synthetic && site != null) {
+      await _waitForPythonSite(site, service: service);
+    }
     if (_disposed || runId != _detailRunId) return;
     trace.mark('runtime_ready');
     // TMDB 与站源详情**并行**启动：整条 TMDB 链（匹配→详情→季度→剧集→视频）以前排在
@@ -8359,28 +9428,30 @@ class AppState extends ChangeNotifier
     // 这里只能用列表条目自带的线路（folder 还没展开）；站源详情回来后会再用 effective
     // 的权威线路补一次映射，见下面的串行等待。
     final tmdb = this.tmdb;
-    if (!tmdb.belongsTo(vod.vodId)) {
-      // 保留的数据属于别的作品：先清掉。归属门是渲染侧的防线，这里清状态本身，
-      // 保证新作品页连一帧旧标题/旧海报的机会都没有。
-      tmdb.clear();
+    if (!continuing) {
+      if (!tmdb.belongsTo(vod.vodId)) {
+        // 保留的数据属于别的作品：先清掉。归属门是渲染侧的防线，这里清状态本身，
+        // 保证新作品页连一帧旧标题/旧海报的机会都没有。
+        tmdb.clear();
+      }
+      _tmdbRunId = runId;
+      _pendingTmdbLoad = tmdb.loadForVod(
+        vod,
+        siteKey: site?.key ?? '',
+        siteName: site?.name ?? '',
+        configId: tmdbConfigId,
+        lines: playLinesOf(vod),
+        // `indexs == 1` 是用户拍板的导航源判据（`Site.indexs`）；合成条目另算，
+        // 见 [_navSourceFor]。其余站点一律按普通站点加载，行为与以前逐字一致。
+        navSource: _navSourceFor(site, vod),
+        preDetail: !synthetic,
+        knownIdentity: _knownIdentityWithoutPlayback(site, vod),
+      );
     }
-    _tmdbRunId = runId;
-    _pendingTmdbLoad = tmdb.loadForVod(
-      vod,
-      siteKey: site?.key ?? '',
-      siteName: site?.name ?? '',
-      configId: tmdbConfigId,
-      lines: playLinesOf(vod),
-      // `indexs == 1` 是用户拍板的导航源判据（`Site.indexs`）；合成条目另算，
-      // 见 [_navSourceFor]。其余站点一律按普通站点加载，行为与以前逐字一致。
-      navSource: _navSourceFor(site, vod),
-      knownIdentity: _knownIdentityWithoutPlayback(site, vod),
-    );
     _notifyIfAlive();
     if (synthetic) {
       // 只等并行的 TMDB 链落地：合成条目的剧集卡片、换源入口与播放入口全部来自它。
       final pending = _pendingTmdbLoad;
-      _pendingTmdbLoad = null;
       if (pending != null) {
         try {
           await pending;
@@ -8392,6 +9463,7 @@ class AppState extends ChangeNotifier
         }
       }
       if (runId != _detailRunId) return;
+      _pendingTmdbLoad = null;
       trace.mark('tmdb_joined');
       _detailPhase = LoadPhase.ready;
       trace.mark('detail_ready', fields: 'result=synthetic');
@@ -8402,41 +9474,63 @@ class AppState extends ChangeNotifier
     try {
       trace.mark('source_start');
       // 已知 atvp_detail 桥接协议先取资源，再逐个取分享链分集。
-      // 在服务层合并成普通详情后，一次交给标准线路 UI 和 TMDB。
-      final outcome = vod.isFolder
-          ? await service.folderDetail(
-              site,
-              vod,
-              isCurrent: () => !_disposed && runId == _detailRunId,
-              onProgress: (partial) {
-                if (_disposed || runId != _detailRunId) return;
-                final source = partial.list.first;
-                final effective = mergeSourceDetailDisplay(
-                  detail: source,
-                  listing: vod,
-                  nameOverride: pushNameOverride,
-                );
-                _detailResult = partial.copyWith(list: [effective]);
-                _selectedVod = effective;
-                trace.mark('first_lines');
-                _notifyIfAlive();
-              },
-            )
-          : await service.detail(
-              site,
-              vod.vodId,
-              // 详情请求自带 ids：上游漏填 vod_id/vod_name 时用它兜底，
-              // 否则整条被丢弃、详情页报「列表条目缺少 vod_id/vod_name」。
-              identity: VodIdentityHint(vodId: vod.vodId, vodName: vod.vodName),
-              // 运行时解析不计入 callMs，站点调用计入；分开记录才能定位等待。
-              onStage: (stage) => trace.mark(
-                stage,
-                fields: stage == 'runtime_preflight_start'
-                    ? 'preparedBefore=${service.router.preparedAvailability(site) != null}'
-                    : '',
-              ),
-              isCurrent: () => !_disposed && runId == _detailRunId,
-            );
+      // 目录每次返回已完成的线路，选集不等待其余分享链或历史续播解析。
+      final checked = vod is _CheckedHistoryShare ? vod.takeResponse() : null;
+      final outcome =
+          checked ??
+          (vod.isFolder
+              ? await service.folderDetail(
+                  site,
+                  vod,
+                  isCurrent: () => !_disposed && runId == _detailRunId,
+                  onProgress: (partial) {
+                    if (_disposed || runId != _detailRunId) return;
+                    final source = partial.list.first;
+                    final effective = mergeSourceDetailDisplay(
+                      detail: source,
+                      listing: vod,
+                      nameOverride: pushNameOverride,
+                    );
+                    _detailResult = partial.copyWith(list: [effective]);
+                    _selectedVod = effective;
+                    trace.mark('first_lines');
+                    if (tmdb.belongsTo(vod.vodId, siteKey: site.key) ||
+                        (continuing &&
+                            identical(
+                              tmdb.vod?.recommendation,
+                              vod.recommendation,
+                            ))) {
+                      unawaited(
+                        tmdb.acceptFolderLines(
+                          playLinesOf(effective),
+                          navSource: _navSourceFor(site, vod),
+                          siteKey: site.key,
+                          vodId: effective.vodId,
+                          sourceTitle: effective.vodName,
+                        ),
+                      );
+                    }
+                    _notifyIfAlive();
+                  },
+                )
+              : await service.detail(
+                  site,
+                  vod.vodId,
+                  // 详情请求自带 ids：上游漏填 vod_id/vod_name 时用它兜底，
+                  // 否则整条被丢弃、详情页报「列表条目缺少 vod_id/vod_name」。
+                  identity: VodIdentityHint(
+                    vodId: vod.vodId,
+                    vodName: vod.vodName,
+                  ),
+                  // 运行时解析不计入 callMs，站点调用计入；分开记录才能定位等待。
+                  onStage: (stage) => trace.mark(
+                    stage,
+                    fields: stage == 'runtime_preflight_start'
+                        ? 'preparedBefore=${service.router.preparedAvailability(site) != null}'
+                        : '',
+                  ),
+                  isCurrent: () => !_disposed && runId == _detailRunId,
+                ));
       if (runId != _detailRunId) {
         // 已被更新的请求（或已离开详情页）取代：结果直接丢弃，不写回状态。
         log.debug(
@@ -8449,6 +9543,18 @@ class AppState extends ChangeNotifier
         'source_return',
         fields: 'callMs=${outcome.latency.inMilliseconds}',
       );
+      if (vod is _CheckedHistoryShare &&
+          (outcome.value.list.length != 1 ||
+              !historyShareMatchesWork(
+                outcome.value.list.single,
+                vod,
+                vod.expected,
+              ))) {
+        throw AppError(
+          AppErrorKind.playbackUrlMissing,
+          '分享链接已指向其他作品，请重新打开历史详情或换源',
+        );
+      }
       final returnedDetail = outcome.value.list.firstOrNull;
       final effective = returnedDetail == null
           ? vod
@@ -8501,6 +9607,21 @@ class AppState extends ChangeNotifier
         'detail_ready',
         fields: 'result=${returnedDetail == null ? 'empty' : 'source'}',
       );
+      final effectiveLines = playLinesOf(effective);
+      if (effectiveLines.isNotEmpty &&
+          (tmdb.belongsTo(vod.vodId, siteKey: site.key) ||
+              (continuing &&
+                  identical(tmdb.vod?.recommendation, vod.recommendation)))) {
+        unawaited(
+          tmdb.acceptFolderLines(
+            effectiveLines,
+            navSource: _navSourceFor(site, vod),
+            siteKey: site.key,
+            vodId: effective.vodId,
+            sourceTitle: effective.vodName,
+          ),
+        );
+      }
       _notifyIfAlive();
       // 等并行启动的那一轮 TMDB 收尾，再用权威线路补一次映射。为什么要等而不是
       // 直接发第二次：同一作品换线路会清掉季度解析，两次调用叠在一起会互相覆盖。
@@ -8603,7 +9724,7 @@ class AppState extends ChangeNotifier
       final service = sourceKey.isNotEmpty ? context?.service : _siteService;
       final site = sourceKey.isNotEmpty
           ? context?.siteByKey(siteKey)
-          : siteByKey(siteKey);
+          : siteInActiveSource(siteKey);
       if (service == null || site == null) return null;
       await _waitForPythonSite(site, service: service);
       if (_disposed || _isStale(isCurrent)) return null;
@@ -8679,7 +9800,7 @@ class AppState extends ChangeNotifier
       return null;
     }
     final sourceRecord = _recordForPlaybackService(service);
-    final inspectPlaylistContent =
+    final inspectAndroidPlaylist =
         sourceRecord != null &&
         (sourceRecord.bridgeTransport.trim() == androidManagedBridgeTransport ||
             _requiresAndroidExecution(sourceRecord));
@@ -8694,13 +9815,16 @@ class AppState extends ChangeNotifier
             _playbackSourceIsCurrent(
               service,
               sourceRecord,
-              requireAndroid: inspectPlaylistContent,
+              requireAndroid: inspectAndroidPlaylist,
             ));
     await _waitForPythonSite(site, service: service);
     if (!current()) return null;
     SpiderProxySession? owner;
     try {
       final runtime = service.router.runtimeFor(site);
+      // JVM 站源也会返回无后缀、octet-stream 的 HLS，必须按内容补判，不能当普通 M3U 播放。
+      final inspectJvmMedia =
+          runtime is SidecarRuntime && runtime.spider.manifest.runtime == 'jvm';
       if (runtime is SidecarRuntime) {
         owner = await runtime.prepareProxySession(service, isCurrent: current);
         if (!current()) {
@@ -8729,6 +9853,43 @@ class AppState extends ChangeNotifier
         unawaited(owner?.close());
         return null;
       }
+      // 仅保留同一站源、同一普通 HTTP 会话里仍新鲜的转正预载。
+      // 受管地址、JVM owner 和探测播放列表始终重建，不复用旧授权。
+      final session = _proxySession;
+      final prior = retainedCurrentEpisodePreloadIdentity;
+      final target = Uri.tryParse(outcome.value.url ?? '')?.removeFragment();
+      if (prior != null &&
+          session != null &&
+          target != null &&
+          owner == null &&
+          !inspectAndroidPlaylist &&
+          !inspectJvmMedia &&
+          session.targetResolver == null &&
+          !session.inspectPlaylistContent &&
+          playerOptions.preloadNext &&
+          identical(site, _lastPlaybackSite) &&
+          identical(service, _lastPlaybackService) &&
+          outcome.value.action == PlaybackAction.direct &&
+          retainCurrentEpisodePrefetchForIdentity(
+            _resolvedEpisodeIdentity(
+              session: session,
+              decision: outcome.value,
+              target: target,
+              episodeTarget: episodeTarget,
+              flag: flag ?? '',
+              vodId: vodId ?? '',
+              offsetMs: prior.targetOffsetMs,
+            ),
+          )) {
+        final retained = _proxiedPlaybackDecision(
+          outcome.value,
+          _proxy.urlFor(session, target),
+        );
+        _lastDecision = retained;
+        _lastError = null;
+        _notifyIfAlive();
+        return retained;
+      }
       _revokeHttpProxySession();
       // 逻辑起点取自**本次决策返回的 URL**；归属记录取自这次解析的播放上下文
       // （`serviceOverride`），所以历史续播/跨配置播放也能映射到自己那台设备。
@@ -8736,6 +9897,10 @@ class AppState extends ChangeNotifier
         outcome.value,
         service: serviceOverride,
       );
+      final inspectPlaylistContent =
+          inspectAndroidPlaylist ||
+          (inspectJvmMedia &&
+              detectMediaFormat(outcome.value.url) == MediaFormat.unknown);
       final decision = inspectPlaylistContent
           ? await _proxyDecision(
               outcome.value,
@@ -8799,7 +9964,7 @@ class AppState extends ChangeNotifier
     final poster = posterUrl.trim();
     if (database == null || poster.isEmpty || item.vodPic == poster) return;
     // 隐身模式不写历史，也不做历史回填。
-    if (incognito) return;
+    if (incognito || isHistoryReadOnly(item)) return;
     try {
       database.upsertHistory(
         siteKey: item.siteKey,
@@ -8846,7 +10011,12 @@ class AppState extends ChangeNotifier
     final database = _database;
     final identity = TmdbIdentity.of(item.mediaType, item.tmdbId);
     // 隐身模式不写历史（与 `updateHistoryPoster` 同一条闸门）。
-    if (database == null || identity == null || incognito) return;
+    if (database == null ||
+        identity == null ||
+        incognito ||
+        parseSourceKey(sourceKey).isWebDav) {
+      return;
+    }
     try {
       final changed = database.updateHistoryIdentity(
         siteKey: siteKey,
@@ -8855,6 +10025,7 @@ class AppState extends ChangeNotifier
         mediaType: identity.mediaType.wireName,
         sourceKey: sourceKey,
       );
+      _refreshHistoryMetadata();
       if (changed > 0) notifyListeners();
     } catch (error) {
       log.warning('回写历史 TMDB 身份失败：$error', scope: 'history');
@@ -8971,10 +10142,12 @@ class AppState extends ChangeNotifier
         _playbackContextSignatures.remove(key);
         return null;
       }
-      signature = '$version\n$_mergedSourcesSignature\n${_androidExecutionEpochs[key] ?? 0}';
+      signature =
+          '$version\n$_mergedSourcesSignature\n${_androidExecutionEpochs[key] ?? 0}';
       final cached = _playbackContexts[key];
       if (cached != null && _playbackContextSignatures[key] == signature) {
-        if (_requiresAndroidExecution(cached.record) && _executionOverlay(cached.record) == null) {
+        if (_requiresAndroidExecution(cached.record) &&
+            _executionOverlay(cached.record) == null) {
           return null;
         }
         return cached;
@@ -9001,7 +10174,9 @@ class AppState extends ChangeNotifier
     final config = key == activeSourceKey
         ? effectiveConfig
         : _withLocalSourcesIfPresent(
-            _requiresAndroidExecution(record) ? _executionOverlay(record) : record.config,
+            _requiresAndroidExecution(record)
+                ? _executionOverlay(record)
+                : record.config,
           );
     if (config == null || config.sites.isEmpty) {
       _playbackContexts.remove(key);
@@ -9214,6 +10389,33 @@ class AppState extends ChangeNotifier
         flag: flag,
         episodeId: episodeId,
       );
+      // 播放归因：若此次起播源自首页个性推荐（如 AI / TMDB / 豆瓣），
+      // 自动将之前的「查看详情」升级记录为高权重的「点击播放」信号。
+      if (_homeRecommendationSignals != null) {
+        final identity = TmdbIdentity.from(mediaType, tmdbId);
+        final detail = identity == null
+            ? null
+            : _tmdbService.cachedDetail(identity);
+        final genres = <String>[
+          if (detail != null) ...extractTmdbDetailGenres(detail),
+          if (vod.extra['type_name'] is String)
+            ...normalizeGenreTags(vod.extra['type_name'] as String),
+          if (vod.extra['vod_class'] is String)
+            ...normalizeGenreTags(vod.extra['vod_class'] as String),
+        ];
+        final countries = <String>[
+          if (detail != null) ...extractTmdbDetailCountries(detail),
+          if ((vod.vodArea ?? '').trim().isNotEmpty)
+            normalizeOriginCountry(vod.vodArea!),
+        ].where((c) => c.isNotEmpty).toList();
+        _homeRecommendationSignals!.attributePlaybackStart(
+          title: vod.vodName,
+          tmdbId: tmdbId,
+          mediaType: mediaType,
+          genres: genres,
+          countries: countries,
+        );
+      }
       if (!_disposed) progressRevision.value++;
       // 崩溃恢复上下文（P2-8）：与历史同源，但只存标识与进度。
       _recordRecoveryPlayback(
@@ -9653,7 +10855,7 @@ class AppState extends ChangeNotifier
   /// 落库）时什么都不做——下一次进度写入会带上剧名，海报由懒补图接上。
   void _applyPushMatch({required String vodId, required TmdbItem item}) {
     final row = findHistory(siteKey: pushSiteKey, vodId: vodId);
-    if (row == null) return;
+    if (row == null || isHistoryReadOnly(row)) return;
     final poster = (item.posterUrl ?? '').trim();
     try {
       _database?.upsertHistory(
@@ -9756,6 +10958,11 @@ class AppState extends ChangeNotifier
         bridgeTransport: bridgeTransport.trim(),
       );
       database.saveConfigSites(id, config.sites);
+      _collectImportedAdRuleCandidates(
+        config,
+        name,
+        configUrl.isEmpty ? origin : configUrl,
+      );
       _configs = database.listConfigs();
       _importDiagnosticsSummary = diagnostics.isEmpty
           ? null
@@ -9882,6 +11089,12 @@ class AppState extends ChangeNotifier
           accessToken: incoming.accessToken.isEmpty
               ? next.accessToken
               : incoming.accessToken,
+          omdbApiKey: incoming.omdbApiKey.isEmpty
+              ? next.omdbApiKey
+              : incoming.omdbApiKey,
+          mdblistApiKey: incoming.mdblistApiKey.isEmpty
+              ? next.mdblistApiKey
+              : incoming.mdblistApiKey,
         );
       }
     }
@@ -9930,8 +11143,8 @@ class AppState extends ChangeNotifier
 
   /// 实时同步已把新记录落库（`design/01` §4.2）：刷新内存历史视图。
   ///
-  /// 历史页是每次 build 直接读 `recentHistory()` 的，因此这里只需要
-  /// 通知监听者重建；不通知的后果是「库里有了但页面上一直看不到」。
+  /// 历史页每次 build 从数据库读取完整历史集，因此这里只需要通知监听者
+  /// 重建；不通知的后果是「库里有了但页面上一直看不到」。
   @override
   void notifySyncedDataChanged() {
     notifyListeners();
@@ -9994,7 +11207,10 @@ class AppState extends ChangeNotifier
     final database = _database;
     if (database == null) return 0;
     try {
-      return database.historyCount(sourceKey: sourceKey ?? historySourceFilter);
+      return database.historyCount(
+        sourceKey: sourceKey ?? historySourceFilter,
+        includeWebDav: sourceKey != null || historyScopeIsGlobal,
+      );
     } catch (error) {
       log.warning('统计播放历史失败：$error', scope: 'history');
       return 0;
@@ -10026,8 +11242,120 @@ class AppState extends ChangeNotifier
     }
   }
 
+  /// 只为可见卡片读取本地刮削结果；保留历史原名用于匹配、分组和续播。
+  ({String title, String? poster, String episodeLabel}) historyCardMetadata(
+    PlaybackHistory row,
+  ) {
+    final episode = ResumeEpisode(
+      row.episodeName,
+      workTitle: row.vodName,
+      movie: row.mediaType == 'movie',
+    );
+    var episodeLabel = row.siteKey == pushSiteKey && episode.number <= 0
+        ? (pushEpisodeLabel(row.episodeName).isEmpty
+              ? episode.raw
+              : pushEpisodeLabel(row.episodeName))
+        : episode.label;
+    ({String title, String? poster, String episodeLabel}) original() =>
+        (title: row.vodName, poster: row.vodPic, episodeLabel: episodeLabel);
+    final database = _database;
+    if (database == null || isHistoryReadOnly(row)) return original();
+    final configId = row.sourceKey.isEmpty || row.sourceKey == activeSourceKey
+        ? tmdbConfigId
+        : database.configIdBySourceKey(row.sourceKey);
+    final match = configId == null
+        ? null
+        : DatabaseTmdbMatchStore(database: database, configId: configId).find(
+            siteKey: row.siteKey,
+            vodId: row.vodId,
+            sourceTitle: row.vodName,
+          );
+    final saved = TmdbIdentity.from(row.mediaType, row.tmdbId);
+    final item = match?.toItem();
+    final identity = saved ?? item?.identity;
+    if (identity == null) return original();
+    if (identity.mediaType == TmdbMediaType.movie) {
+      episodeLabel = episode.raw;
+    } else if (episode.hasSeason) {
+      final scraped = episode.scrapedLabel(
+        _tmdbService.cachedSeasonEpisodes(identity, episode.seasonNumber),
+      );
+      if (scraped.isNotEmpty) episodeLabel = scraped;
+    }
+    final detail = _tmdbService.cachedDetail(identity);
+    final matched = item?.identity == identity ? item : null;
+    if (detail == null && matched == null) return original();
+    final tmdb = detail == null
+        ? TmdbDetailData.fromItem(matched!)
+        : TmdbDetailData.fromDetail(
+            detail,
+            imageBase: tmdbConfig.imageBase,
+            backdropBase: tmdbConfig.backdropBase,
+            item:
+                matched ??
+                TmdbItem(
+                  tmdbId: identity.tmdbId,
+                  mediaType: identity.mediaType,
+                  title: '',
+                ),
+          );
+    final data = SourceMetaResolver.resolve(
+      pipeline: metaPipeline,
+      source: Vod(vodId: row.vodId, vodName: row.vodName, vodPic: row.vodPic),
+      tmdb: tmdb,
+    );
+    return (
+      episodeLabel: episodeLabel,
+      title: data.title.trim().isEmpty ? row.vodName : data.title,
+      poster: metaPipeline.orderOf(MetaField.poster).isEmpty
+          ? null
+          : data.posterUrl ?? row.vodPic,
+    );
+  }
+
+  /// 历史页的完整记录集，不使用首页/推荐用的 100 条采样上限。
+  List<PlaybackHistory> historyLibrary({String? sourceKey}) {
+    final database = _database;
+    if (database == null) return const [];
+    try {
+      return database.allHistory(
+        sourceKey: sourceKey ?? historySourceFilter,
+        includeWebDav: sourceKey != null || historyScopeIsGlobal,
+      );
+    } catch (error) {
+      log.warning('读取完整播放历史失败：$error', scope: 'history');
+      return const [];
+    }
+  }
+
+  /// 历史页的完整搜索结果，不使用 100 条上限。
+  List<PlaybackHistory> searchHistoryLibrary(
+    String keyword, {
+    String? sourceKey,
+  }) {
+    final database = _database;
+    if (database == null) return const [];
+    try {
+      return database.searchAllHistory(
+        keyword,
+        sourceKey: sourceKey ?? historySourceFilter,
+        includeWebDav: sourceKey != null || historyScopeIsGlobal,
+      );
+    } catch (error) {
+      log.warning('搜索完整播放历史失败：$error', scope: 'history');
+      return const [];
+    }
+  }
+
+  /// 未匹配的云端历史只读；再次同步完成来源绑定后恢复普通历史操作。
+  bool isHistoryReadOnly(PlaybackHistory record) =>
+      parseSourceKey(record.sourceKey).isWebDav;
   void deleteHistory(int id) {
-    _database?.deleteHistory(id);
+    final database = _database;
+    if (database == null) return;
+    final record = database.historyById(id);
+    if (record != null && isHistoryReadOnly(record)) return;
+    database.deleteHistory(id);
     notifyListeners();
   }
 
@@ -10037,28 +11365,46 @@ class AppState extends ChangeNotifier
   /// 全局历史模式下清全部。`clearAll` 供「清空全部」入口显式指定。
   void clearHistory({bool clearAll = false}) {
     final scope = clearAll ? '' : historySourceFilter;
-    _database?.clearHistory(sourceKey: scope);
+    final database = _database;
+    if (database == null) return;
+    final records = database.allHistory(sourceKey: scope);
+    database.clearHistory(
+      sourceKey: scope,
+      preserveSourceKeys: _unmappedWebDavSourceKeys(records),
+    );
     // 「清空历史」同时清季度进度，但**保留**匹配与绑定（`03` §6.5）。
     _database?.clearTmdbSeasonProgress();
     log.info('已清空播放历史（配置未受影响）', scope: 'history');
     notifyListeners();
   }
 
+  Set<String> _unmappedWebDavSourceKeys(List<PlaybackHistory> records) {
+    return {
+      for (final record in records)
+        if (parseSourceKey(record.sourceKey).isWebDav) record.sourceKey,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // 历史同名聚合（读视图）
   // -------------------------------------------------------------------------
 
-  /// 历史页的**分组视图**：把 [recentHistory] / [searchHistory] 的结果按
+  /// 历史页的**分组视图**：把 [historyLibrary] / [searchHistoryLibrary] 的结果按
   /// [historyAggregation] 投影成一张卡一组。
   ///
   /// 关键约束（对应 `docs/phase5/design/05`）：
   /// - 聚合只是**读视图**：写入仍是一集一条记录，切回 `none` 立刻恢复原样；
   /// - 组内代表记录取 `updatedAt` 最新（安卓 §8.1）；
   /// - 搜索关键词命中组内**任一成员**即保留该组（否则「搜某集搜不到」）。
-  List<HistoryGroup> historyGroups({String keyword = ''}) {
-    final records = keyword.isEmpty ? recentHistory() : searchHistory(keyword);
+  List<HistoryGroup> historyGroups({
+    String keyword = '',
+    List<PlaybackHistory>? records,
+  }) {
+    final entries =
+        records ??
+        (keyword.isEmpty ? historyLibrary() : searchHistoryLibrary(keyword));
     return groupHistory([
-      for (final record in records) _historyGroupInputOf(record),
+      for (final record in entries) _historyGroupInputOf(record),
     ], mode: historyAggregation);
   }
 
@@ -10096,6 +11442,10 @@ class AppState extends ChangeNotifier
     final key = sourceKey.trim();
     if (key.isEmpty) return null;
     if (key == activeSourceKey) return null;
+    final source = parseSourceKey(key);
+    if (source.isWebDav) {
+      return '来源未知 · ${source.webDavDigest.substring(0, 8)}';
+    }
     final record = _database?.configBySourceKey(key);
     if (record != null) {
       final name = record.name.trim();
@@ -10176,6 +11526,9 @@ class AppState extends ChangeNotifier
         title: title,
         subtitle: subtitle,
         vodPic: vodPic,
+        sourceDigest: kind == 'vod' && activeSourceKey.isNotEmpty
+            ? webDavSourceDigest(activeSourceKey)
+            : '',
       );
     }
     notifyListeners();
@@ -10540,15 +11893,20 @@ class AppState extends ChangeNotifier
       await _yieldBackgroundWork();
       if (!current()) return;
       final binding = _cspBinding.forConfig(config);
-      final candidates = config.sites.where(
-        (site) => CspJvmBinding.matches(site.api) &&
-            directSpiderKind(site) == null &&
-            JarSourceSpec.parse(site.effectiveJar(config.spider)) != null,
-      ).toList();
+      final candidates = config.sites
+          .where(
+            (site) =>
+                CspJvmBinding.matches(site.api) &&
+                directSpiderKind(site) == null &&
+                JarSourceSpec.parse(site.effectiveJar(config.spider)) != null,
+          )
+          .toList();
       final installedKeys = await binding.existingSiteKeysInBackground(
         candidates.map((site) => site.key).toList(),
       );
-      final missing = candidates.where((site) => !installedKeys.contains(site.key)).toList();
+      final missing = candidates
+          .where((site) => !installedKeys.contains(site.key))
+          .toList();
       if (!current() || missing.isEmpty) return;
       started = true;
       final urls = <String>{};
@@ -12324,6 +13682,7 @@ class AppState extends ChangeNotifier
       stage = 'opening_mark';
       final point = await startAt(durationMs);
       if (!current() || point < 0 || point >= durationMs) return;
+      preload._target = target;
       preload._startMs = point;
       preload._durationMs = durationMs;
       preload._decision = _proxiedPlaybackDecision(
@@ -12336,6 +13695,12 @@ class AppState extends ChangeNotifier
       );
       _proxy.primeEpisodePrefetch(
         session,
+        identity: episodePreloadIdentityFor(
+          preload,
+          episodeTarget: episodeTarget,
+          flag: flag,
+          vodId: vodId,
+        ),
         startMs: point,
         immediateNext: immediateNext,
       );
@@ -12362,7 +13727,126 @@ class AppState extends ChangeNotifier
         _proxy.episodePrefetchReady(session);
   }
 
-  ({PlaybackDecision decision, int startMs, int durationMs})?
+  // 只比较解析后的实际资源，不把临时的回环 URL 当作上游身份。
+  EpisodePreloadIdentity _resolvedEpisodeIdentity({
+    required PlaybackDecision decision,
+    required Uri target,
+    required ProxySession session,
+    required String episodeTarget,
+    required String flag,
+    required String vodId,
+    required int offsetMs,
+  }) => EpisodePreloadIdentity(
+    url: target.toString(),
+    headers:
+        (decision.upstreamHeaders ?? decision.headers)?.asRequestHeaders ??
+        const {},
+    proxyScope: jsonEncode([
+      session.fingerprint,
+      session.siteKey,
+      vodId,
+      flag,
+      episodeTarget,
+    ]),
+    targetOffsetMs: offsetMs,
+    subtitleScope: jsonEncode([
+      for (final s in decision.subs) [s.url, s.name, s.lang, s.format, s.flag],
+    ]),
+    streamScope: jsonEncode([
+      decision.qualityIndex,
+      decision.format,
+      decision.parseSource,
+      for (final q in decision.qualities) [q.name, q.url],
+    ]),
+  );
+
+  EpisodePreloadIdentity? episodePreloadIdentityFor(
+    EpisodePreload preload, {
+    required String episodeTarget,
+    required String flag,
+    required String vodId,
+  }) {
+    final session = preload._session;
+    final decision = preload._decision;
+    final target = preload._target;
+    if (session == null ||
+        decision == null ||
+        target == null ||
+        !_ownsEpisodePreload(preload)) {
+      return null;
+    }
+    return _resolvedEpisodeIdentity(
+      session: session,
+      decision: decision,
+      target: target,
+      episodeTarget: episodeTarget,
+      flag: flag,
+      vodId: vodId,
+      offsetMs: preload._startMs,
+    );
+  }
+
+  EpisodePreloadIdentity? retainedEpisodePreloadIdentity(
+    EpisodePreload preload,
+  ) {
+    final session = preload._session;
+    if (session == null || !_ownsEpisodePreload(preload)) return null;
+    return _proxy.retainedEpisodeIdentity(session);
+  }
+
+  bool retainEpisodePrefetchForIdentity(
+    EpisodePreload preload,
+    EpisodePreloadIdentity identity,
+  ) {
+    final session = preload._session;
+    if (session == null || !_ownsEpisodePreload(preload)) return false;
+    return _proxy.retainEpisodePrefetchForIdentity(session, identity);
+  }
+
+  void invalidateEpisodePreloadIdentity(EpisodePreload preload) {
+    final session = preload._session;
+    if (session == null) return;
+    _proxy.invalidateEpisodePreloadIdentity(session);
+  }
+
+  EpisodePreloadIdentity? get retainedCurrentEpisodePreloadIdentity {
+    final session = _proxySession;
+    if (session == null) return null;
+    return _proxy.retainedEpisodeIdentity(session);
+  }
+
+  bool retainCurrentEpisodePrefetchForIdentity(
+    EpisodePreloadIdentity identity,
+  ) {
+    final session = _proxySession;
+    if (session == null) return false;
+    return _proxy.retainEpisodePrefetchForIdentity(session, identity);
+  }
+
+  void invalidateCurrentEpisodePreloadIdentity() {
+    final session = _proxySession;
+    if (session == null) return;
+    _proxy.invalidateEpisodePreloadIdentity(session);
+  }
+
+  /// 将片头识别结果绑定到实际预载令牌，取消或重新预载同一集时不能误用。
+  void attachEpisodeOpening(
+    EpisodePreload preload, {
+    required List<RawSkipSegment> segments,
+    required bool lookupAttempted,
+  }) {
+    final identity = retainedEpisodePreloadIdentity(preload);
+    if (identity == null || preload._durationMs <= 0) return;
+    preload._opening = EpisodePreloadOpeningHandoff(
+      offsetMs: preload._startMs,
+      preparedDurationMs: preload._durationMs,
+      identity: identity,
+      segments: segments,
+      lookupAttempted: lookupAttempted,
+    );
+  }
+
+  ({PlaybackDecision decision, int startMs, int durationMs, EpisodePreloadOpeningHandoff? opening})?
   takeEpisodePreload(EpisodePreload preload, {EpisodePreload? followup}) {
     if (!episodePreloadReady(preload)) {
       discardEpisodePreload(preload);
@@ -12395,6 +13879,7 @@ class AppState extends ChangeNotifier
       decision: decision,
       startMs: preload._startMs,
       durationMs: preload._durationMs,
+      opening: preload._opening,
     );
   }
 
@@ -12522,7 +14007,7 @@ class AppState extends ChangeNotifier
   );
 
   /// [managedResolver] 非空才提供 guest 传输授权；来源检查提示不授权地址。
-  /// [inspectPlaylistContent] 仅强制 Android 来源 HTTP 媒体经代理补判清单；
+  /// [inspectPlaylistContent] 强制 Android/JVM 来源 HTTP 媒体经代理补判清单；
   /// 未映射的目标仍必须通过普通策略，且不准对被拒目标退回直连。
   Future<PlaybackDecision> _proxyDecision(
     PlaybackDecision decision, {
@@ -12552,7 +14037,7 @@ class AppState extends ChangeNotifier
       final policyDecision = _proxy.policy.evaluateStatic(target);
       if (!policyDecision.allowed) {
         if (inspectPlaylistContent) {
-          throw AppError(AppErrorKind.siteNetwork, '安卓来源媒体目标不在代理策略允许范围内');
+          throw AppError(AppErrorKind.siteNetwork, '来源媒体目标不在代理策略允许范围内');
         }
         log.info(
           '目标不在代理策略允许范围内，保持直连 '
@@ -12723,6 +14208,53 @@ class AppState extends ChangeNotifier
 
   FollowingSettings get followingSettings =>
       _uiPreferences?.followingSettings ?? FollowingSettings.defaults;
+
+  CalendarFeedSource get calendarFeedSource =>
+      CalendarFeedSource.fromName(followingSettings.calendarSource);
+
+  String get calendarTraktClientId => followingSettings.traktClientId;
+
+  Map<String, int> get followingResolvedTmdbIds =>
+      _followingAirTimeService?.resolvedTmdbIds ?? const {};
+
+  void clearFollowingAirTimeCache() => _followingAirTimeService?.clearCache();
+
+  Future<bool> setCalendarFeedSource(CalendarFeedSource source) async {
+    final store = _uiPreferences;
+    if (store == null) return false;
+    final saving = store.rememberFollowingSettings(
+      followingSettings.copyWith(calendarSource: source.name),
+    );
+    log.info('切换追剧日历数据源 source=${source.name}', scope: 'calendar');
+    _notifyIfAlive();
+    return saving;
+  }
+
+  Future<bool> setCalendarTraktClientId(String clientId) async {
+    final store = _uiPreferences;
+    if (store == null) return false;
+    final trimmed = clientId.trim();
+    final saving = store.rememberFollowingSettings(
+      followingSettings.copyWith(traktClientId: trimmed),
+    );
+    _calendarDiscoveryService?.clearCache();
+    _notifyIfAlive();
+    return saving;
+  }
+
+  List<CalendarDiscoveryEntry> cachedCalendarDiscovery(
+    CalendarFeedSource source,
+  ) => _calendarDiscoveryService?.cachedEntriesFor(source) ?? const [];
+
+  Future<CalendarDiscoveryResult> loadCalendarDiscovery({
+    required CalendarFeedSource source,
+    required DateTime anchor,
+    bool forceRefresh = false,
+  }) => _ensureCalendarDiscoveryService().load(
+    source: source,
+    anchor: anchor,
+    forceRefresh: forceRefresh,
+  );
 
   /// 自动检查定时器是否在运行（默认开启语义的可观察出口）。
   bool get followingAutoCheckActive => _followingTimer != null;
@@ -13186,13 +14718,20 @@ class AppState extends ChangeNotifier
   void dispose() {
     cancelNavigationPlayback(null, 'state_disposed');
     _cancelSearchWork();
+    _cancelCategoryRequests(reason: '状态已释放');
     _disposed = true;
+    _resetTmdbAutoRoutes();
     for (final entry in _backgroundYields.entries) {
       entry.key.cancel();
       entry.value.complete();
     }
     _backgroundYields.clear();
+    webDavSyncState.removeListener(notifyListeners);
+    webDavSyncState.dispose();
+    unawaited(_portableChanges?.cancel());
+    _lanMesh?.dispose();
     progressRevision.dispose();
+    historyMetadataRevision.dispose();
     revokeProxySession();
     unawaited(_pythonEnvironment.close());
     _detailRunId++;
@@ -13206,6 +14745,8 @@ class AppState extends ChangeNotifier
     _epgService?.close();
     _homeHeroSession?.dispose();
     _homeHeroSession = null;
+    _homeRecommendationSignals?.dispose();
+    _homeRecommendationSignals = null;
     _recommendationDependencies?.close();
     _detailRatingService?.close();
     _externalMetaService?.close();

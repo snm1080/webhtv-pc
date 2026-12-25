@@ -7,6 +7,8 @@ library;
 import 'dart:convert';
 
 import 'live_catchup.dart';
+import 'live_timeshift.dart';
+import 'tmdb_identity.dart';
 import 'tmdb_source_payload.dart';
 
 // ---------------------------------------------------------------------------
@@ -78,6 +80,57 @@ Map<String, Object?> asMap(Object? value) {
     return value.map((key, item) => MapEntry(key.toString(), item));
   }
   return const {};
+}
+
+final RegExp _vodHtmlBreak = RegExp(
+  r'<\s*(?:br\s*/?|/\s*(?:p|div|li|tr|h[1-6]))\s*>',
+  caseSensitive: false,
+);
+final RegExp _vodHtmlTag = RegExp(r'<[^>]*>');
+final RegExp _vodHtmlEntity = RegExp(
+  r'&#(?:x([0-9a-fA-F]+)|([0-9]+));|&(nbsp|amp|lt|gt|quot|apos);',
+  caseSensitive: false,
+);
+
+/// Removes station-supplied HTML and normalizes VOD description whitespace.
+String? cleanVodContentText(String? value) {
+  if (value == null) return null;
+  var text = value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  if (text.contains('<')) {
+    text = text
+        .replaceAllMapped(_vodHtmlBreak, (_) => '\n')
+        .replaceAll(_vodHtmlTag, '');
+  }
+  if (text.contains('&')) {
+    text = text.replaceAllMapped(_vodHtmlEntity, (match) {
+      final hex = match.group(1);
+      final decimal = match.group(2);
+      final code = hex != null
+          ? int.tryParse(hex, radix: 16)
+          : decimal != null
+          ? int.tryParse(decimal)
+          : const {
+              'nbsp': 0xA0,
+              'amp': 0x26,
+              'lt': 0x3C,
+              'gt': 0x3E,
+              'quot': 0x22,
+              'apos': 0x27,
+            }[match.group(3)?.toLowerCase()];
+      if (hex != null || decimal != null) {
+        if (code == null ||
+            code < 0 ||
+            code > 0x10FFFF ||
+            (code >= 0xD800 && code <= 0xDFFF)) {
+          return String.fromCharCode(0xFFFD);
+        }
+      }
+      return code == null ? match.group(0)! : String.fromCharCode(code);
+    });
+  }
+  text = text.replaceAll('\u00A0', ' ').replaceAll('\u3000', ' ');
+  final cleaned = text.split('\n').map((line) => line.trim()).join('\n').trim();
+  return cleaned.isEmpty ? null : cleaned;
 }
 
 /// 头部字段名大小写不敏感，输出时保留首次出现的原始键名（设计要求 §7.4.6）。
@@ -387,6 +440,7 @@ class LiveChannel {
     this.group = '未分组',
     HeaderMap? header,
     this.catchup = CatchupSpec.none,
+    this.timeshift,
     Map<String, Object?> extra = const {},
   }) : urls = List.unmodifiable(urls),
        header = header ?? HeaderMap(),
@@ -409,6 +463,9 @@ class LiveChannel {
   /// 频道级回看参数；空表示该频道不支持回看。
   final CatchupSpec catchup;
 
+  /// 仅 JSON 频道显式声明；与 EPG catchup 独立，使用前还须按当前时刻校验。
+  final LiveTimeshiftSpec? timeshift;
+
   final Map<String, Object?> extra;
 
   static LiveChannel fromJson(Object? value) {
@@ -422,6 +479,7 @@ class LiveChannel {
       group: asNonEmptyString(map['group']) ?? '未分组',
       header: HeaderMap(asMap(map['header'])),
       catchup: CatchupSpec.fromJson(map['catchup']),
+      timeshift: LiveTimeshiftSpec.fromJson(map['timeshift']),
       extra: {
         for (final entry in map.entries)
           if (!{
@@ -433,6 +491,7 @@ class LiveChannel {
             'group',
             'header',
             'catchup',
+            'timeshift',
           }.contains(entry.key))
             entry.key: entry.value,
       },
@@ -449,6 +508,7 @@ class LiveChannel {
     'group': group,
     if (header.isNotEmpty) 'header': header.toJson(),
     if (!catchup.isEmpty) 'catchup': catchup.toJson(),
+    if (timeshift != null) 'timeshift': timeshift!.toJson(),
   };
 }
 
@@ -528,6 +588,7 @@ class Site {
     this.style,
     this.hide = false,
     this.indexs,
+    this.danmaku,
     Map<String, Object?> extra = const {},
   }) : header = header ?? HeaderMap(),
        extra = Map.unmodifiable(extra);
@@ -551,7 +612,25 @@ class Site {
   final Object? style;
   final bool hide;
   final int? indexs;
+
+  /// 站点级弹幕开关（对齐安卓 `Site.getDanmaku()`）：`0` 表示禁用自动弹幕搜索，
+  /// 缺省或非 `0` 表示允许。
+  final int? danmaku;
   final Map<String, Object?> extra;
+
+  /// 本站点是否允许自动搜索弹幕库（`danmaku == 0` 时禁用）。
+  bool get allowsAutoDanmaku => danmaku != 0;
+
+  static int? _parseSiteDanmaku(Object? value) {
+    if (value == null) return null;
+    if (value is bool) return value ? 1 : 0;
+    final parsed = asInt(value);
+    if (parsed != null) return parsed;
+    final text = asString(value)?.trim().toLowerCase();
+    if (text == 'false' || text == 'off' || text == 'no') return 0;
+    if (text == 'true' || text == 'on' || text == 'yes') return 1;
+    return null;
+  }
 
   static Site? fromJson(Object? value) {
     final map = asMap(value);
@@ -575,6 +654,7 @@ class Site {
       'style',
       'hide',
       'indexs',
+      'danmaku',
     };
     final extra = <String, Object?>{};
     for (final entry in map.entries) {
@@ -600,6 +680,7 @@ class Site {
       style: map['style'],
       hide: asFlag(map['hide']),
       indexs: asInt(map['indexs']),
+      danmaku: _parseSiteDanmaku(map['danmaku']),
       extra: extra,
     );
   }
@@ -628,6 +709,7 @@ class Site {
     if (style != null) 'style': style,
     if (hide) 'hide': 1,
     if (indexs != null) 'indexs': indexs,
+    if (danmaku != null) 'danmaku': danmaku,
     ...extra,
   };
 }
@@ -924,6 +1006,12 @@ class VodFilterGroup {
 /// 拿这条 id 去 `ids=` 详情接口会被判为业务错误（真机实测 2026-10-20）。
 const String bridgeFolderVodIdPrefix = 'atvp_detail:';
 
+/// 网盘聚合源为历史续播生成的合成条目 id。
+const String bridgeResumeVodIdPrefix = 'atvp_resume:';
+
+bool isBridgeResumeVodId(String vodId) =>
+    vodId.startsWith(bridgeResumeVodIdPrefix);
+
 /// `vod_id` 是否为网盘聚合的目录条目（历史记录没有 `vod_tag`，只能认前缀）。
 bool isBridgeFolderVodId(String vodId) =>
     vodId.startsWith(bridgeFolderVodIdPrefix);
@@ -985,7 +1073,10 @@ class Vod {
     this.vodActor,
     this.vodPlayFrom,
     this.vodPlayUrl,
+    this.vodPlayId,
     this.vodTag,
+    this.verifiedHistoryIdentity,
+    this.recommendation,
     Map<String, Object?> extra = const {},
   }) : extra = Map.unmodifiable(extra);
 
@@ -1004,6 +1095,9 @@ class Vod {
 
   /// 剧集地址，`$$$` 分隔线路，`#` 分隔剧集，`剧集名$地址` 组成一部剧集。
   final String? vodPlayUrl;
+
+  /// 爬虫列表显式指定要进入的剧集原始入口；缺失或空串时不启用显式选集。
+  final String? vodPlayId;
 
   /// 条目类型（TVBox 约定，见 [Vod.isFolder]）：`folder` = 目录（需用
   /// `t=<vod_id>` 展开）、
@@ -1030,6 +1124,12 @@ class Vod {
 
   final Map<String, Object?> extra;
 
+  /// 本次历史详情已核验的作品；不从站源 JSON 读取，也不写入协议或缓存。
+  final TmdbIdentity? verifiedHistoryIdentity;
+
+  /// 本次从推荐卡片进入详情的元数据。仅用于同页接续，不读写站源协议或缓存。
+  final TmdbItem? recommendation;
+
   TmdbSourcePayload? get tmdb => TmdbSourcePayload.fromJson(extra['tmdb']);
 
   static Vod? fromJson(Object? value) {
@@ -1053,6 +1153,7 @@ class Vod {
       'vod_actor',
       'vod_play_from',
       'vod_play_url',
+      'vod_play_id',
       'vod_tag',
       'vodTag',
     };
@@ -1065,13 +1166,14 @@ class Vod {
       vodName: name,
       vodPic: asNonEmptyString(map['vod_pic']),
       vodRemarks: asNonEmptyString(map['vod_remarks']),
-      vodContent: asNonEmptyString(map['vod_content']),
+      vodContent: cleanVodContentText(asString(map['vod_content'])),
       vodArea: asNonEmptyString(map['vod_area']),
       vodYear: asNonEmptyString(map['vod_year']),
       vodDirector: asNonEmptyString(map['vod_director']),
       vodActor: asNonEmptyString(map['vod_actor']),
       vodPlayFrom: asNonEmptyString(map['vod_play_from']),
       vodPlayUrl: asNonEmptyString(map['vod_play_url']),
+      vodPlayId: asNonEmptyString(map['vod_play_id']),
       vodTag:
           asNonEmptyString(map['vod_tag']) ?? asNonEmptyString(map['vodTag']),
       extra: extra,
@@ -1091,6 +1193,7 @@ class Vod {
     if (vodActor != null) 'vod_actor': vodActor,
     if (vodPlayFrom != null) 'vod_play_from': vodPlayFrom,
     if (vodPlayUrl != null) 'vod_play_url': vodPlayUrl,
+    if (vodPlayId != null) 'vod_play_id': vodPlayId,
     if (vodTag != null) 'vod_tag': vodTag,
   };
 }
@@ -1250,23 +1353,59 @@ enum DanmakuSourceKind {
   /// 静态弹幕文件（`http(s)` 弹幕文件、本地文件）。
   staticFile,
 
-  /// 直播弹幕（`ws`/`wss`）：需要 WebSocket 会话，本阶段不支持。
+  /// 直播弹幕（`ws`/`wss`）：通过 WebSocket 会话接收增量弹幕。
   live,
+
+  /// 站源订阅弹幕（`spider://<siteKey>/<id>`，对齐安卓 `DanmakuUrlPolicy.SourceType.SPIDER`）。
+  spider,
 
   /// 协议不受支持。
   unsupported,
 }
 
+/// 解析严格 `spider://<siteKey>/<id>` 弹幕地址（对齐安卓 `DanmakuUrlPolicy.parseSpider`）。
+({String siteKey, String id})? parseSpiderDanmakuUrl(String url) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) return null;
+  if (!trimmed.toLowerCase().startsWith('spider://')) return null;
+  if (trimmed.contains('?') || trimmed.contains('#')) return null;
+  final rest = trimmed.substring('spider://'.length);
+  final slash = rest.indexOf('/');
+  if (slash <= 0 || slash >= rest.length - 1) return null;
+  final rawAuthority = rest.substring(0, slash);
+  final rawPath = rest.substring(slash + 1);
+  if (rawPath.contains('/')) return null;
+  try {
+    final siteKey = Uri.decodeComponent(rawAuthority).trim();
+    final id = Uri.decodeComponent(rawPath).trim();
+    if (siteKey.isEmpty || id.isEmpty) return null;
+    return (siteKey: siteKey, id: id);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 构造标准 `spider://<encodedSiteKey>/<encodedId>` 地址。
+String buildSpiderDanmakuUrl(String siteKey, String id) {
+  final key = siteKey.trim();
+  final itemId = id.trim();
+  if (key.isEmpty || itemId.isEmpty) {
+    throw ArgumentError('Invalid spider danmaku source');
+  }
+  return 'spider://${Uri.encodeComponent(key)}/${Uri.encodeComponent(itemId)}';
+}
+
 /// 一个弹幕源（播放结果里的 `danmaku` 条目）。
 ///
 /// 字段与 WebHTV Android 的 `com.fongmi.android.tv.bean.Danmaku` 对齐：
-/// `name`、`url`，外加 `source`/`from`/`site` 等来源标记。
+/// `name`、`url`，外加 `source`/`from`/`site` 与 `apiSourceName` 来源标记。
 /// 解析细节见 `lib/core/danmaku.dart`。
 class DanmakuSource {
   const DanmakuSource({
     required this.url,
     this.name = '',
     this.source = '',
+    this.apiSourceName = '',
     this.selected = false,
   });
 
@@ -1276,7 +1415,24 @@ class DanmakuSource {
   /// 来源标记（`source`/`from`/`site`/`provider`/`platform` 任一）。
   final String source;
 
+  /// API 来源名（`apiSourceName`/`apiSource`/`api_source`/`api_source_name`）。
+  final String apiSourceName;
+
   final bool selected;
+
+  DanmakuSource copyWith({
+    String? url,
+    String? name,
+    String? source,
+    String? apiSourceName,
+    bool? selected,
+  }) => DanmakuSource(
+    url: url ?? this.url,
+    name: name ?? this.name,
+    source: source ?? this.source,
+    apiSourceName: apiSourceName ?? this.apiSourceName,
+    selected: selected ?? this.selected,
+  );
 
   /// 展示名：名称 → 来源 → 地址末段（对齐 Android `Danmaku.getName`）。
   String get displayName {
@@ -1288,21 +1444,30 @@ class DanmakuSource {
   /// 地址是否是直播弹幕（`ws`/`wss`）。
   bool get isLive => classify() == DanmakuSourceKind.live;
 
+  /// 地址是否是站源订阅弹幕（`spider://`）。
+  bool get isSpider => classify() == DanmakuSourceKind.spider;
+
   Map<String, Object?> toJson() => {
     'name': name,
     'url': url,
     'source': source,
+    if (apiSourceName.isNotEmpty) 'apiSourceName': apiSourceName,
     'selected': selected,
   };
 
   /// 判定源类型（与 Android `DanmakuUrlPolicy.classify` 取舍一致）：
-  /// `http/https/file` → 静态；`ws/wss` → 直播；其余 → 不支持。
+  /// `http/https/file` → 静态；`ws/wss` → 直播；`spider://` → 站源订阅；其余 → 不支持。
   DanmakuSourceKind classify() {
     final trimmed = url.trim();
     if (trimmed.isEmpty) return DanmakuSourceKind.unsupported;
     // Windows 盘符路径（`C:\...`）先于 URI 解析判定，否则会被当成 scheme。
     if (RegExp(r'^[A-Za-z]:[\\/]').hasMatch(trimmed)) {
       return DanmakuSourceKind.staticFile;
+    }
+    if (trimmed.toLowerCase().startsWith('spider:')) {
+      return parseSpiderDanmakuUrl(trimmed) != null
+          ? DanmakuSourceKind.spider
+          : DanmakuSourceKind.unsupported;
     }
     final uri = Uri.tryParse(trimmed);
     if (uri == null) return DanmakuSourceKind.unsupported;

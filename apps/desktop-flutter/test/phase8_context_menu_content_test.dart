@@ -9,6 +9,8 @@ import 'package:webhtv_pc/ui/danmaku_settings_page.dart';
 import 'package:webhtv_pc/state/app_state.dart';
 import 'package:webhtv_pc/ui/settings_overview_page.dart';
 
+import 'player_history_lines_test.dart'
+    show closeHistory, mountHistory, settleHistory;
 import 'support/player_page_harness.dart';
 
 /// 从真实的 `PlayerPage` 右键菜单里读出内容结构。
@@ -180,8 +182,7 @@ void main() {
         lessThan(viewport.height - 16),
         reason: '主列放不下就得滚动，用户又会看不见下面的分组（main=$main）',
       );
-      // 11 行 × 36 + 上下 xs 内边距 = 404。
-      expect(main.height, 11 * 36 + 2 * 4);
+      expect(main.height, 11 * 36);
     });
 
     testWidgets('分组行本身没有 selected 勾（勾只属于组内的叶子）', (tester) async {
@@ -254,7 +255,7 @@ void main() {
       await mouse.moveTo(Offset.zero);
     });
 
-    testWidgets('逐个展开每个分组：第 2 列的行数与内容表一致（共 51 项）', (tester) async {
+    testWidgets('逐个展开每个分组：第 2 列的行数与内容表一致（共 55 项）', (tester) async {
       await _openMenu(tester);
 
       // 计数口径是「该组飞出列的行数」：基线 44，加屏显样式 1 项、HDR 两项，
@@ -263,13 +264,14 @@ void main() {
       //
       // P2 的增减（相对 51）：弹幕三项从「轨道」挪进新的「弹幕」组 → 轨道
       // -3、弹幕 +3；「设置 → 弹幕库」子菜单删除 → 设置 -1。净 -1，即 50。
-      // 新增「显示片段高亮」开关后共 51。
+      // 新增「显示片段高亮」开关后共 51，再加「播放核心」和「刷新播放」共 53，
+      // 弹幕升级新增「弹幕内容…」「本地弹幕文件…」后共 55。
       const expected = <String, int>{
-        '播放': 11,
+        '播放': 13,
         '速度': 6,
         '字幕': 4,
-        // 弹幕（开关 / 搜索弹幕… / 弹幕设置…）独立成组。
-        '弹幕': 3,
+        // 弹幕（开关 / 搜索弹幕… / 弹幕内容… / 本地弹幕文件… / 弹幕设置…）独立成组。
+        '弹幕': 5,
         '画面': 4,
         '声音': 3,
         // 只剩视频轨 / 字幕轨——弹幕项已迁走。
@@ -287,12 +289,13 @@ void main() {
       }
       expect(
         expected.values.reduce((a, b) => a + b),
-        51,
+        55,
         reason:
-            '十一个分组的项数之和必须是 51：P2 前是 51（基线 44 + 屏显样式 1 + '
+            '十一个分组的项数之和必须是 55：P2 前是 51（基线 44 + 屏显样式 1 + '
             'HDR 2 + 关键帧与缩略图 3 + 拖动暂停 1），'
             'P2 把弹幕三项从「轨道」挪进「弹幕」组（-3 +3），'
-            '并删除「设置 → 弹幕库」子菜单（-1），新增片段高亮开关（+1）',
+            '并删除「设置 → 弹幕库」子菜单（-1），新增片段高亮开关（+1），'
+            '新增播放核心和刷新播放入口（+2），弹幕升级新增弹幕内容与本地弹幕文件（+2）',
       );
       for (final entry in expected.entries) {
         await _drill(tester, entry.key);
@@ -302,6 +305,48 @@ void main() {
           reason: '「${entry.key}」飞出列的行数不对',
         );
       }
+    });
+
+    testWidgets('播放/暂停后只有一个刷新播放动作，点选后关闭菜单', (tester) async {
+      final playback = await mountHistory(tester, hydrationEnabled: false);
+      expect(playback.media.opened, hasLength(1));
+      await tester.tapAt(const Offset(300, 260), buttons: kSecondaryButton);
+      await settlePlayerPage(tester);
+      await _drill(tester, '播放');
+
+      const playKey = ValueKey('player-menu-item-play');
+      const refreshKey = ValueKey('player-menu-item-refresh');
+      final rows = _rowsAt(tester, 1);
+      final playIndex = rows.indexWhere((row) => row.key == playKey);
+      expect(playIndex, isNonNegative);
+      final refresh = find.byKey(refreshKey);
+      expect(refresh, findsOneWidget);
+      expect(rows[playIndex + 1].key, refreshKey);
+      expect(
+        find.descendant(of: refresh, matching: find.text('刷新播放')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: refresh, matching: find.byIcon(Icons.refresh)),
+        findsOneWidget,
+      );
+
+      await tester.tap(refresh);
+      await settleHistory(tester);
+      expect(find.byType(PlayerContextMenu), findsNothing);
+      expect(playback.media.opened, hasLength(2));
+      await closeHistory(tester);
+    });
+
+    testWidgets('「播放核心」展开 MPV 与 MDK，默认仅选中 MPV', (tester) async {
+      await _openMenu(tester);
+      await _drill(tester, '播放');
+      await _drill(tester, '播放核心：MPV');
+
+      final rows = _rowsAt(tester, 2);
+      expect(rows.map((row) => _labelOf(tester, row)), ['MPV', 'MDK']);
+      expect(rows.map((row) => _isChecked(tester, row)), [true, false]);
+      expect(rows.every((row) => !_isDisabled(tester, row)), isTrue);
     });
 
     // 死项检查现在要**走遍所有层级**：分组行把它们的孩子藏进了第 2 列，
@@ -355,9 +400,11 @@ void main() {
       // 而且它们不许从菜单里消失（用「隐藏」代替「灰掉」也算失败）。
       // 本用例的环境：单一音轨、本集无跳过片段标记、还没拿到播放诊断。
       expect(disabled, [
-        // 播放分组先遍历；时长未知时，关键帧入口按设计置灰而不是隐藏。
+        // 模拟请求尚未加载：刷新不能与首次加载并行，时长未知也不能跳关键帧；尚未载入弹幕时「弹幕内容…」置灰。
+        '刷新播放',
         '前一个关键帧  Ctrl+Shift+←',
         '后一个关键帧  Ctrl+Shift+→',
+        '弹幕内容…',
         '音轨…',
         '清除本片标记',
         '播放诊断',
@@ -610,11 +657,7 @@ void main() {
         for (final row in rows)
           if (_hasFlyout(tester, row)) _labelOf(tester, row),
       ];
-      expect(parents, [
-        '播放参数',
-        '字幕源',
-        '控制栏按钮',
-      ], reason: '设置组下的三棵子树必须都在，且顺序固定');
+      expect(parents, ['播放参数', '字幕源', '控制栏按钮'], reason: '设置组下的三棵子树必须都在，且顺序固定');
 
       // 至少一个**跳转项**：长文本表单留在专门页面（见 player_page 里的注释）。
       final leaves = [
@@ -860,11 +903,7 @@ void main() {
         findsNothing,
         reason: '「弹幕库」子菜单已被「弹幕 → 弹幕设置…」整页吸收，不得留在「设置」组',
       );
-      expect(
-        find.text('弹幕库'),
-        findsNothing,
-        reason: '「设置」组里不得再有「弹幕库」这一行',
-      );
+      expect(find.text('弹幕库'), findsNothing, reason: '「设置」组里不得再有「弹幕库」这一行');
     });
 
     // 本轮有意改落点：「弹幕设置…」不再直接 push 整页，而是先开页签式弹层；

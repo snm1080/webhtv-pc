@@ -11,6 +11,7 @@ import '../core/history_aggregation.dart';
 import '../core/history_grouping.dart';
 import '../core/history_scope.dart';
 import '../core/history_view.dart';
+import '../core/source_key.dart';
 import '../services/history_poster_repair.dart';
 import '../services/storage.dart';
 import '../services/tmdb_history.dart';
@@ -18,6 +19,7 @@ import '../state/app_state.dart';
 import '../core/protocol.dart';
 import '../core/push_parser.dart';
 import 'glass_dialog.dart';
+import 'poster_caption_metrics.dart';
 import 'poster_image.dart';
 import 'browse_pages.dart';
 import 'common.dart';
@@ -46,16 +48,8 @@ const double _historyCardTargetWidth = 150;
 /// 历史卡片列间距（= 首页海报墙的列间距，见上）。
 const double _historyCardSpacing = 14;
 
-/// 历史卡片海报下方的文字区高度（片名 + 集名两行）。
-///
-/// 给死高度而不是让它自适应：格子高度由「海报 2:3 + 本值」精确算出，文字区
-/// 一旦浮动，海报就会被压成非 2:3（与首页 `_posterCaptionHeight` 同理）。
-const double _historyCaptionHeight = 40;
-
-/// 文字区允许的**最大**放大倍数（无障碍字号只缩不放）。
-///
-/// 与首页 `_VodCard` 同值同理由：文字区是固定高度，放大时不让步就会溢出格子。
-const double _historyTextScaleMax = 1.25;
+/// Caption reserve at ordinary text sizes, excluding the poster gap.
+const double _historyCaptionHeight = 44;
 
 /// 海报格度量：最近观看与收藏共用（`DESIGN.md` 的「内容网格」一套尺度）。
 ///
@@ -66,17 +60,63 @@ const double _historyTextScaleMax = 1.25;
 ///
 /// 与首页海报墙（`browse_pages.dart#_gridDelegate`）同一套算法：那份是文件
 /// 私有常量，改动时必须与 [_historyCardTargetWidth] 一起改。
-SliverGridDelegate _posterGridDelegate(double maxWidth) {
+SliverGridDelegate _posterGridDelegate(
+  BuildContext context,
+  double maxWidth,
+  Iterable<({String title, String? subtitle})> captions, {
+  double progressExtent = 0,
+}) {
   final usable = maxWidth - AppSpace.lg * 2;
   final columns = (usable / (_historyCardTargetWidth + _historyCardSpacing))
       .round()
       .clamp(2, 12);
   final cellWidth = (usable - (columns - 1) * _historyCardSpacing) / columns;
+  final caption = posterCaptionExtent(
+    context,
+    width: cellWidth,
+    minimum: _historyCaptionHeight - progressExtent,
+    captions: captions,
+  );
   return SliverGridDelegateWithFixedCrossAxisCount(
     crossAxisCount: columns,
     crossAxisSpacing: _historyCardSpacing,
     mainAxisSpacing: AppSpace.sm,
-    mainAxisExtent: cellWidth * 1.5 + AppSpace.sm + _historyCaptionHeight,
+    mainAxisExtent: cellWidth * 1.5 + progressExtent + AppSpace.xs + caption,
+  );
+}
+
+class _HistoryToolbar extends StatelessWidget {
+  const _HistoryToolbar({required this.search, required this.actions});
+
+  final Widget search;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+      final wide = constraints.maxWidth >= 900 * scale;
+      return Flex(
+        direction: wide ? Axis.horizontal : Axis.vertical,
+        crossAxisAlignment: wide
+            ? CrossAxisAlignment.center
+            : CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            flex: wide ? 1 : 0,
+            fit: wide ? FlexFit.tight : FlexFit.loose,
+            child: search,
+          ),
+          SizedBox(width: wide ? 12 : 0, height: wide ? 0 : 8),
+          Wrap(
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: actions,
+          ),
+        ],
+      );
+    },
   );
 }
 
@@ -223,17 +263,10 @@ class _HistoryPageState extends State<HistoryPage> {
     });
   }
 
-  /// 当前展示的分组（聚合卡 / 逐条记录，取决于 [AppState.historyAggregation]）。
-  ///
-  /// 删除态与多选态仍按**记录级 id** 工作（见 [_deleteOne] / [_confirmDeleteSelected]）：
-  /// 聚合卡是多条记录的**读视图**，删除必须逐条落到真实记录上，
-  /// 否则「删一张卡」会连带抹掉别的集的进度。
-  List<HistoryGroup> get _groups => _state.historyGroups(keyword: _keyword);
-
-  /// 当前展示的历史记录（拍平，供既有按条逻辑使用）。
-  List<PlaybackHistory> get _items => _keyword.isEmpty
-      ? _state.recentHistory()
-      : _state.searchHistory(_keyword);
+ /// 当前展示的历史记录（拍平，供既有按条逻辑使用）。
+ List<PlaybackHistory> get _items => _keyword.isEmpty
+     ? _state.historyLibrary()
+     : _state.searchHistoryLibrary(_keyword);
 
   /// 空态。
   ///
@@ -296,10 +329,11 @@ class _HistoryPageState extends State<HistoryPage> {
     final candidates = <PlaybackHistory>[];
     final seen = <String>{};
     for (final item in _items) {
+      if (_state.isHistoryReadOnly(item)) continue;
       final hasPic = item.vodPic != null && item.vodPic!.trim().isNotEmpty;
       // 推送行即使有图也要补：推送源给的是网盘 logo，刮削海报才对（安卓同逻辑）。
       if (hasPic && item.siteKey != pushSiteKey) continue;
-      final key = '${item.siteKey}@@@${item.vodId}';
+      final key = '${item.sourceKey}@@@${item.siteKey}@@@${item.vodId}';
       if (seen.add(key)) candidates.add(item);
       if (candidates.length >= 12) break;
     }
@@ -314,6 +348,10 @@ class _HistoryPageState extends State<HistoryPage> {
     );
     var changed = false;
     for (final item in candidates) {
+      if (item.siteKey != pushSiteKey &&
+          (_state.historyCardMetadata(item).poster?.trim().isNotEmpty ?? false)) {
+        continue;
+      }
       // 推送行：先用 TMDB 匹配记录的海报（按标题域回退，旧记录换了 vod id 也能命中）。
       if (item.siteKey == pushSiteKey) {
         final scraped = _state
@@ -336,9 +374,16 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _state.historyMetadataRevision,
+    builder: (context, _) => _buildHistory(context),
+  );
+
+  Widget _buildHistory(BuildContext context) {
     final items = _items;
-    final groups = _groups;
+    final itemsById = {for (final item in items) item.id: item};
+    final hasDeletable = items.any((item) => !_state.isHistoryReadOnly(item));
+    final groups = _state.historyGroups(keyword: _keyword, records: items);
     // Esc 退出删除态（`design/01` §3.1 的「退出方式」列）。
     //
     // 用 `CallbackShortcuts` + `Focus(autofocus: true)`，与播放页同一套写法
@@ -364,27 +409,24 @@ class _HistoryPageState extends State<HistoryPage> {
                 padding: const EdgeInsets.all(12),
                 child: Material(
                   type: MaterialType.transparency,
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          decoration: const InputDecoration(
-                            isDense: true,
-                            prefixIcon: Icon(Icons.search),
-                            hintText: '搜索片名或剧集名',
-                          ),
-                          onChanged: (value) => setState(() {
-                            final next = value.trim();
-                            _keyword = next;
-                            // 搜索词变化**不退出**模式，但多选态下必须清空已选
-                            // （否则会删到看不见的条目，`design/01` §3.2）。
-                            // `withKeyword` 在值未变时返回同一实例，所以这里
-                            // 无条件调用是安全的——它不会把用户刚勾的项清掉。
-                            _view = _view.withKeyword(next);
-                          }),
-                        ),
+                  child: _HistoryToolbar(
+                    search: TextField(
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        prefixIcon: Icon(Icons.search),
+                        hintText: '搜索片名或剧集名',
                       ),
-                      const SizedBox(width: 12),
+                      onChanged: (value) => setState(() {
+                        final next = value.trim();
+                        _keyword = next;
+                        // 搜索词变化**不退出**模式，但多选态下必须清空已选
+                        // （否则会删到看不见的条目，`design/01` §3.2）。
+                        // `withKeyword` 在值未变时返回同一实例，所以这里
+                        // 无条件调用是安全的——它不会把用户刚勾的项清掉。
+                        _view = _view.withKeyword(next);
+                      }),
+                    ),
+                    actions: [
                       // 工具栏按模式渲染（`design/01` §3.1）：
                       // 多选态下只留「取消」在工具栏，其余动作在下面的多选工具栏里。
                       if (_view.mode == HistoryViewMode.none) ...[
@@ -414,7 +456,7 @@ class _HistoryPageState extends State<HistoryPage> {
                           icon: const Icon(Icons.auto_awesome_outlined),
                         ),
                         const SizedBox(width: 8),
-                        if (items.isNotEmpty)
+                        if (hasDeletable)
                           OutlinedButton.icon(
                             key: const ValueKey('history-bulk-delete'),
                             onPressed: () => setState(
@@ -475,7 +517,8 @@ class _HistoryPageState extends State<HistoryPage> {
                         // 只勾**当前可见**的（§3.2）：搜索后被挡住的不得被勾。
                         onPressed: () => setState(
                           () => _view = _view.selectAll([
-                            for (final item in items) item.id,
+                            for (final item in items)
+                              if (!_state.isHistoryReadOnly(item)) item.id,
                           ]),
                         ),
                         child: const Text('全选'),
@@ -581,11 +624,25 @@ class _HistoryPageState extends State<HistoryPage> {
                                   AppSpace.lg + shellDockBottomInsetOf(context),
                                 ),
                                 gridDelegate: _posterGridDelegate(
+                                  context,
                                   constraints.maxWidth,
+                                  groups.map(
+                                    (group) => (
+                                      title: group.representative.vodName,
+                                      subtitle: _historySubtitle(
+                                        group.representative,
+                                      ),
+                                    ),
+                                  ),
+                                  progressExtent: 4,
                                 ),
                                 itemCount: groups.length,
                                 itemBuilder: (context, index) =>
-                                    _buildHistoryCard(context, groups[index]),
+                                    _buildHistoryCard(
+                                      context,
+                                      groups[index],
+                                      record: itemsById[groups[index].representative.id],
+                                    ),
                               ),
                         ),
                 ),
@@ -597,6 +654,12 @@ class _HistoryPageState extends State<HistoryPage> {
     );
   }
 
+  String _historySubtitle(HistoryGroupInput item) {
+    if (item.siteKey != pushSiteKey) return item.episodeName;
+    final label = pushEpisodeLabel(item.episodeName);
+    return label.isEmpty ? item.episodeName : label;
+  }
+
   /// 单张历史卡片（对齐上游 `res/layout/adapter_vod.xml`）。
   ///
   /// 卡片渲染的是**一组**（[HistoryGroup]）：聚合模式下是同名作品合并后的
@@ -606,9 +669,15 @@ class _HistoryPageState extends State<HistoryPage> {
   /// **片名只渲染一次 `Text`**：`integration_test/phase5_sync_flow_test.dart`
   /// 按 `find.text(name)` 断言 `findsOneWidget`。`Tooltip` 的 `message` 是字符串、
   /// 不产生 `Text`，但这里仍然不加 tooltip——片名与集名已各占一行。
-  Widget _buildHistoryCard(BuildContext context, HistoryGroup group) {
+  Widget _buildHistoryCard(
+    BuildContext context,
+    HistoryGroup group, {
+    PlaybackHistory? record,
+  }) {
     final theme = Theme.of(context);
     final item = group.representative;
+    final metadata = record == null ? null : _state.historyCardMetadata(record);
+    final readOnly = parseSourceKey(item.sourceKey).isWebDav;
     // 来源标注（用户 2026-10-27：「标注当前线路和非当前线路」）。
     // 组内成员可能来自多个源：只要**有一个非当前源**就标注，并给出总数。
     final otherSources = [
@@ -634,8 +703,8 @@ class _HistoryPageState extends State<HistoryPage> {
     }
     return InkWell(
       key: ValueKey('history-row-${item.id}'),
-      onTap: () => _onCardTap(group),
-      onLongPress: _onCardLongPress,
+      onTap: () => _onCardTap(group, record),
+      onLongPress: readOnly ? null : _onCardLongPress,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -647,9 +716,11 @@ class _HistoryPageState extends State<HistoryPage> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  PosterImage(url: item.vodPic),
+                  PosterImage(
+                    url: metadata == null ? item.vodPic : metadata.poster,
+                  ),
                   // 多选态：左上角复选框（§3.1）。
-                  if (_view.mode == HistoryViewMode.multiSelect)
+                  if (_view.mode == HistoryViewMode.multiSelect && !readOnly)
                     Positioned(
                       left: 4,
                       top: 4,
@@ -664,7 +735,7 @@ class _HistoryPageState extends State<HistoryPage> {
                       ),
                     ),
                   // 删除态：盖一层删除遮罩（对齐上游 `@id/delete`）。
-                  if (_view.mode == HistoryViewMode.singleDelete)
+                  if (_view.mode == HistoryViewMode.singleDelete && !readOnly)
                     Container(
                       key: ValueKey('history-delete-overlay-${item.id}'),
                       color: theme.colorScheme.surface.withValues(alpha: 0.72),
@@ -676,7 +747,7 @@ class _HistoryPageState extends State<HistoryPage> {
                       ),
                     ),
                   // 删除态下隐藏进度角标（对齐上游：删除态是「另一个模式」）。
-                  if (_view.mode != HistoryViewMode.singleDelete)
+                  if (_view.mode != HistoryViewMode.singleDelete || readOnly)
                     Positioned(
                       left: 6,
                       bottom: 6,
@@ -687,12 +758,12 @@ class _HistoryPageState extends State<HistoryPage> {
                       ),
                     ),
                   // 来源（含未知来源）仅在海报左上标注，副标题只显示集名。
-                  if (_view.mode != HistoryViewMode.singleDelete &&
+                  if ((_view.mode != HistoryViewMode.singleDelete || readOnly) &&
                       sourceLabel != null)
                     Positioned(
                       left: 6,
                       // 多选态的勾选框占住左上角，chip 让到它下方，避免叠字。
-                      top: _view.mode == HistoryViewMode.multiSelect ? 30 : 6,
+                      top: _view.mode == HistoryViewMode.multiSelect && !readOnly ? 30 : 6,
                       // 同时给 right：chip 的宽度必须被海报宽约束住，否则长
                       // 来源名会撑出海报（`Positioned` 只给 left 时是不定宽）。
                       right: 6,
@@ -706,7 +777,7 @@ class _HistoryPageState extends State<HistoryPage> {
                     ),
                   // 聚合数量：组内多于一条时显示「N 集」，
                   // 让用户一眼看出这张卡是合并过的而不是单条记录。
-                  if (_view.mode != HistoryViewMode.singleDelete &&
+                  if ((_view.mode != HistoryViewMode.singleDelete || readOnly) &&
                       group.aggregated)
                     Positioned(
                       right: 6,
@@ -730,50 +801,26 @@ class _HistoryPageState extends State<HistoryPage> {
             ),
           ),
           const SizedBox(height: AppSpace.xs),
-          // 文字区与首页 `_VodCard` 同形：`Expanded` + 夹住缩放。
-          // `Expanded` 把文字区钉在固定高度上（格子高度已由 `mainAxisExtent`
-          // 算死），海报 2:3 不受文字影响。
-          //
-          // 字号/行高也**照抄首页 `_VodCard`**（13/1.2 与 11/1.2，而不是 M3 默认的
-          // 14/1.43 与 12/1.33）：这不是为了「好看」，是 1.25 倍 clamp 能不能成立
-          // 的算术前提——40px 文字区在 1.25 倍下只放得下 32px 的本征高度，
-          // M3 默认两行要 35.98px（×1.25 = 44.98px，溢出 5px，已实测）。
-          // 首页那套 28.8px（×1.25 = 36px）才留得住 4px 余量；两者不一致会让
-          // 「同一套尺度」名存实亡（`design/01` §2.2 第 1 条要求取值一致）。
           Expanded(
-            child: MediaQuery.withClampedTextScaling(
-              maxScaleFactor: _historyTextScaleMax,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    item.vodName,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontSize: 13,
-                      height: 1.2,
-                    ),
-                  ),
-                  Text(
-                    item.siteKey == pushSiteKey
-                        ? (pushEpisodeLabel(item.episodeName).isEmpty
-                              ? item.episodeName
-                              : pushEpisodeLabel(item.episodeName))
-                        : item.episodeName,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontSize: 11,
-                      height: 1.2,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  metadata?.title ?? item.vodName,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: posterCaptionTitleStyle(theme),
+                ),
+                Text(
+                  metadata?.episodeLabel ?? _historySubtitle(item),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: posterCaptionSubtitleStyle(theme),
+                ),
+              ],
             ),
           ),
         ],
@@ -786,9 +833,17 @@ class _HistoryPageState extends State<HistoryPage> {
   ///
   /// 删除态下「点谁删谁」（对齐上游 `HistoryAdapter#setClickListener`）；
   /// 多选态下只切换勾选；默认态按设置分流（Task 8 补）。
-  void _onCardTap(HistoryGroup group) {
-    final record = _recordOf(group.representative);
+  void _onCardTap(HistoryGroup group, PlaybackHistory? cachedRecord) {
+    final record = cachedRecord ?? _recordOf(group.representative);
     if (record == null) return;
+    if (_state.isHistoryReadOnly(record)) {
+      showToast(
+        _view.mode == HistoryViewMode.none
+            ? '云端历史尚未匹配到本地播放源；导入对应源后才能查看详情或续播。'
+            : '来源未匹配的云端历史为只读，无法删除；导入对应播放源并同步后可管理。',
+      );
+      return;
+    }
     final item = record;
     switch (_view.mode) {
       case HistoryViewMode.singleDelete:
@@ -796,7 +851,7 @@ class _HistoryPageState extends State<HistoryPage> {
       case HistoryViewMode.multiSelect:
         setState(() => _view = _view.toggleSelection(item.id));
       case HistoryViewMode.none:
-        unawaited(_openBySetting(group));
+        unawaited(_openBySetting(item));
     }
   }
 
@@ -820,11 +875,14 @@ class _HistoryPageState extends State<HistoryPage> {
   /// **必须逐条走 `state.deleteHistory`**：它同时写 `history_deletions` 标记，
   /// 否则安卓下次推来旧记录会复活（`docs/phase5/design/02` §4.5）。
   void _deleteOne(PlaybackHistory item) {
+    if (_state.isHistoryReadOnly(item)) return;
     _state.deleteHistory(item.id);
     setState(() {
       // 判定基准是**过滤后的可见列表**：搜索出 1 条、删掉它之后才退出；
       // 全量还有条目但被搜索挡住时**不**退出（`design/01` §3.2）。
-      final remaining = _items.where((row) => row.id != item.id).length;
+      final remaining = _items
+          .where((row) => row.id != item.id && !_state.isHistoryReadOnly(row))
+          .length;
       if (remaining == 0) _view = _view.exitMode();
     });
   }
@@ -840,7 +898,12 @@ class _HistoryPageState extends State<HistoryPage> {
   /// 第二条说明来自 `docs/phase5/design/02` §4.5：删除会写
   /// `history_deletions` 标记，避免远端旧记录复活。
   Future<void> _confirmDeleteSelected() async {
-    final ids = _view.selectedInOrder;
+    final itemsById = {for (final item in _items) item.id: item};
+    final ids = <int>[];
+    for (final id in _view.selectedInOrder) {
+      final item = itemsById[id];
+      if (item != null && !_state.isHistoryReadOnly(item)) ids.add(id);
+    }
     if (ids.isEmpty) return;
     final confirmed = await showGlassDialog<bool>(
       context: context,
@@ -888,11 +951,17 @@ class _HistoryPageState extends State<HistoryPage> {
   /// 文案与逻辑**与既有实现一字不差**（`mvp_a_flow_test` 锁定「清空历史」），
   /// 只是从 `onPressed` 内联搬到方法里。
   Future<void> _confirmClearAll() async {
+    final readOnlyCount = _state.historyLibrary().where(_state.isHistoryReadOnly).length;
     final confirmed = await showGlassDialog<bool>(
       context: context,
       builder: (context) => GlassAlertDialog(
         title: const Text('清空播放历史'),
-        content: const Text('该操作只清空播放历史，不会删除配置。'),
+        content: Text(
+          readOnlyCount == 0
+              ? '该操作只清空播放历史，不会删除配置。'
+              : '该操作只清空可删除的播放历史，不会删除配置；来源未匹配的 '
+                    '$readOnlyCount 条云端历史将只读保留。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -947,10 +1016,7 @@ class _HistoryPageState extends State<HistoryPage> {
   ///
   /// 按「点击历史行为」设置分流（`docs/phase6/design/01` §4.1）：
   /// 默认 `detail`（进详情页），`play` 则是既有行为（直接续播）。
-  Future<void> _openBySetting(HistoryGroup group) {
-    final record = _recordOf(group.representative);
-    if (record == null) return Future<void>.value();
-    final item = record;
+  Future<void> _openBySetting(PlaybackHistory item) {
     // 跨源续播（用户 2026-10-27）：这条记录属于**非当前播放源**时，先按
     // 「在当前源里找可替代站点」解析，而不是直接抛「站点已不在当前配置中」。
     // 逐集模式下 group 恒为单条，行为与既有实现一致。
@@ -1149,7 +1215,14 @@ class _FavoritesPageState extends State<FavoritesPage> {
                                   AppSpace.lg + shellDockBottomInsetOf(context),
                             ),
                             gridDelegate: _posterGridDelegate(
+                              context,
                               constraints.maxWidth,
+                              items.map(
+                                (item) => (
+                                  title: item.title,
+                                  subtitle: _favoriteSubtitle(item),
+                                ),
+                              ),
                             ),
                             itemCount: items.length,
                             itemBuilder: (context, index) =>
@@ -1163,11 +1236,13 @@ class _FavoritesPageState extends State<FavoritesPage> {
     );
   }
 
+  String _favoriteSubtitle(FavoriteEntry item) =>
+      (item.subtitle ?? '').isEmpty ? _siteLabel(item.siteKey) : item.subtitle!;
+
   /// 单张收藏卡片：尺寸与文字排版**照抄**历史卡片（`_buildHistoryCard`），
   /// 这样两块海报墙在同一个窗口下不会出现两种格宽/字高。
   Widget _buildCard(BuildContext context, FavoriteEntry item) {
     final theme = Theme.of(context);
-    final siteLabel = _siteLabel(item.siteKey);
     final identity = '${item.kind}-${item.siteKey}-${item.targetId}';
     return InkWell(
       key: ValueKey('favorite-card-$identity'),
@@ -1202,7 +1277,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
                       top: 6,
                       child: Align(
                         alignment: Alignment.centerLeft,
-                        child: _HistoryBadge(text: siteLabel),
+                        child: _HistoryBadge(text: _siteLabel(item.siteKey)),
                       ),
                     ),
                 ],
@@ -1211,35 +1286,25 @@ class _FavoritesPageState extends State<FavoritesPage> {
           ),
           const SizedBox(height: AppSpace.xs),
           Expanded(
-            child: MediaQuery.withClampedTextScaling(
-              maxScaleFactor: _historyTextScaleMax,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    item.title,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontSize: 13,
-                      height: 1.2,
-                    ),
-                  ),
-                  Text(
-                    (item.subtitle ?? '').isEmpty ? siteLabel : item.subtitle!,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontSize: 11,
-                      height: 1.2,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  item.title,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: posterCaptionTitleStyle(theme),
+                ),
+                Text(
+                  _favoriteSubtitle(item),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: posterCaptionSubtitleStyle(theme),
+                ),
+              ],
             ),
           ),
         ],

@@ -9,7 +9,14 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:webhtv_pc/core/tmdb_config.dart';
+import 'package:webhtv_pc/core/tmdb_identity.dart';
 import 'package:webhtv_pc/services/storage.dart';
+import 'package:webhtv_pc/services/tmdb_identity_service.dart';
+import 'package:webhtv_pc/services/tmdb_service.dart';
+import 'package:webhtv_pc/services/tmdb_stores.dart';
 
 void main() {
   group('建表与版本（§6.1/§6.2）', () {
@@ -282,6 +289,155 @@ void main() {
       );
       db.dispose();
     });
+
+    test(
+      'history revalidation deletes only the rejected SQLite cache scopes',
+      () async {
+        final db = AppDatabase.inMemory();
+        addTearDown(db.dispose);
+        final store = DatabaseTmdbMatchStore(database: db, configId: 1);
+        const stale = TmdbItem(
+          tmdbId: 1,
+          mediaType: TmdbMediaType.tv,
+          title: '同名',
+          subtitle: '1990',
+        );
+        store.putManual(
+          siteKey: 's',
+          vodId: 'v',
+          sourceTitles: ['别名'],
+          matchedAt: 1,
+          item: const TmdbItem(
+            tmdbId: 2,
+            mediaType: TmdbMediaType.tv,
+            title: '另一个标题',
+          ),
+        );
+        store.putAuto(
+          siteKey: 's',
+          vodId: 'v',
+          sourceTitle: '同名',
+          item: stale,
+          matchedAt: 2,
+        );
+        store.putAuto(
+          siteKey: 's',
+          vodId: 'v',
+          sourceTitle: '另一个源标题',
+          item: stale,
+          matchedAt: 3,
+        );
+        store.putAuto(
+          siteKey: 'other',
+          vodId: 'v',
+          sourceTitle: '同名',
+          item: stale,
+          matchedAt: 4,
+        );
+        const config = TmdbConfig(apiKey: 'k');
+        final matcher = TmdbIdentityService(
+          config: () => config,
+          store: store,
+          service: TmdbService(
+            config: () => config,
+            client: MockClient(
+              (_) async => http.Response('{"results":[]}', 200),
+            ),
+          ),
+        );
+        const request = TmdbMatchRequest(
+          siteKey: 's',
+          vodId: 'v',
+          sourceTitle: '同名',
+          vodYear: '2024',
+        );
+        expect(
+          (await matcher.match(request, revalidateAutomaticCache: true)).result,
+          isA<TmdbMatchMiss>(),
+        );
+        expect((await matcher.match(request)).result, isA<TmdbMatchMiss>());
+        expect(store.find(siteKey: 's', vodId: 'v')?.isManual, isTrue);
+        expect(
+          store
+              .find(siteKey: 's', vodId: 'v', sourceTitle: '另一个源标题')
+              ?.identity
+              .tmdbId,
+          stale.tmdbId,
+        );
+        expect(
+          store
+              .find(siteKey: 'other', vodId: 'v', sourceTitle: '同名')
+              ?.identity
+              .tmdbId,
+          stale.tmdbId,
+        );
+      },
+    );
+
+    test(
+      'incompatible cross-site automatic cache preserves and conflicts the global title domain',
+      () {
+        final db = AppDatabase.inMemory();
+        addTearDown(db.dispose);
+        final store = DatabaseTmdbMatchStore(database: db, configId: 1);
+        const live = TmdbItem(
+          tmdbId: 1,
+          mediaType: TmdbMediaType.tv,
+          title: '凡人修仙传',
+          subtitle: '2025',
+        );
+        const anime = TmdbItem(
+          tmdbId: 2,
+          mediaType: TmdbMediaType.tv,
+          title: '凡人修仙传',
+          subtitle: '2020',
+        );
+        store.putAuto(
+          siteKey: 'youku',
+          vodId: 'live',
+          sourceTitle: '凡人修仙传',
+          item: live,
+          matchedAt: 1,
+        );
+        store.putAuto(
+          siteKey: 'bili',
+          vodId: 'anime',
+          sourceTitle: '凡人修仙传',
+          item: live,
+          matchedAt: 2,
+        );
+
+        final discard = store.prepareAutomaticDiscard(
+          siteKey: 'bili',
+          vodId: 'anime',
+          sourceTitle: '凡人修仙传',
+          rejects: (record) => record.identity.tmdbId == 1,
+          preserveGlobalTitle: true,
+        );
+        discard();
+        store.putAuto(
+          siteKey: 'bili',
+          vodId: 'anime',
+          sourceTitle: '凡人修仙传',
+          item: anime,
+          matchedAt: 3,
+        );
+
+        expect(
+          store.find(siteKey: 'third', vodId: 'other', sourceTitle: '凡人修仙传'),
+          isNull,
+          reason: 'different auto identities across sites must block the shared title fallback',
+        );
+        final marker = db.findTmdbMatch(
+          configId: 1,
+          siteKey: '',
+          vodId: TmdbCacheKey.normalizeSourceTitle('凡人修仙传'),
+          sourceTitle: '__conflict__',
+          scope: 'title',
+        );
+        expect(marker, isNotNull);
+      },
+    );
 
     test('removeTmdbMatches 删除全部标题键', () {
       final db = AppDatabase.inMemory();

@@ -66,10 +66,32 @@ extension _PlayerPageMenuSections on _PlayerPageState {
         title: '播放',
         items: [
           PlayerMenuItem(
+            id: 'player_core',
+            label: '播放核心：${_playerCore.label}',
+            icon: Icons.memory,
+            enabled: !_coreSwitching,
+            children: [
+              for (final core in PlayerCore.values)
+                PlayerMenuItem(
+                  id: 'player_core_${core.name}',
+                  label: core.label,
+                  selected: core == _playerCore,
+                  onSelect: act(() => unawaited(_switchPlayerCore(core))),
+                ),
+            ],
+          ),
+          PlayerMenuItem(
             id: 'play',
             label: _controller.isPlaying ? '暂停' : '播放',
             icon: _controller.isPlaying ? Icons.pause : Icons.play_arrow,
             onSelect: act(_controller.playOrPause),
+          ),
+          PlayerMenuItem(
+            id: 'refresh',
+            label: '刷新播放',
+            icon: Icons.refresh,
+            enabled: _canRefreshPlayback,
+            onSelect: act(() => unawaited(_refreshPlayback())),
           ),
           // 本地文件没有「集」可换：这两个按钮落到 [_playPrevious] /
           // [_playNext] 的选集分支，而那一支读的是 `_episodes`
@@ -170,7 +192,9 @@ extension _PlayerPageMenuSections on _PlayerPageState {
               id: 'rate_$rate',
               label: '${rate.toString()}×',
               selected: (_controller.rate - rate).abs() < 0.01,
-              onSelect: act(() => _controller.setRate(rate)),
+              onSelect: act(
+                () => unawaited(_observeRateChange(_controller.setRate(rate))),
+              ),
             ),
         ],
       ),
@@ -332,6 +356,19 @@ extension _PlayerPageMenuSections on _PlayerPageState {
             label: '搜索弹幕…',
             icon: Icons.travel_explore,
             onSelect: act(_showDanmakuSearch),
+          ),
+          PlayerMenuItem(
+            id: 'danmaku_content',
+            label: '弹幕内容…',
+            icon: Icons.format_list_bulleted,
+            enabled: _danmakuItems.isNotEmpty,
+            onSelect: act(() => unawaited(_openDanmakuContent())),
+          ),
+          PlayerMenuItem(
+            id: 'danmaku_local_file',
+            label: '本地弹幕文件…',
+            icon: Icons.folder_open_outlined,
+            onSelect: act(() => unawaited(_pickLocalDanmakuFile())),
           ),
           PlayerMenuItem(
             id: 'danmaku_settings',

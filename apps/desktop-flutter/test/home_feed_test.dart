@@ -15,6 +15,29 @@ import 'package:webhtv_pc/core/tmdb_identity.dart';
 import 'package:webhtv_pc/services/storage.dart';
 
 void main() {
+  test('来源未知的只读云端历史不作为首页续播入口', () {
+    const digest =
+        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    final feed = buildHomeFeed(
+      history: const [PlaybackHistory(
+        id: 1,
+        sourceKey: 'webdav|$digest',
+        siteKey: 'site',
+        vodId: 'show',
+        vodName: '云端剧',
+        flag: '线路一',
+        episodeName: '第1集',
+        episodeId: digest,
+        positionMs: 30000,
+        durationMs: 100000,
+        updatedAt: 1000,
+      )],
+      followings: const [],
+    );
+    expect(feed.hero, isEmpty);
+    expect(feed.rails, isEmpty);
+  });
+
   group('homeHeroHeight · 首屏只有一档高度', () {
     // 用户 2026-11-25：「首页风格不统一」——旧版没有 16:9 背景图时把整条 hero 收到
     // 62%，于是那一张成了半屏海报 + 半屏空。高度不再随素材变化。
@@ -681,6 +704,21 @@ void main() {
   });
 
   group('§2.3 理由行', () {
+    test('续播文件名中的集号规范化，原始记录保留用于起播', () {
+      final record = _history(
+        episode: 'S02E12(3.01 GB)',
+        positionMs: 300000,
+        durationMs: 600000,
+      );
+      final feed = buildHomeFeed(history: [record], followings: const []);
+      expect(feed.hero.single.episodeLabel, '第12集');
+      expect(feed.hero.single.reason, '继续观看 · 第12集 · 剩 5 分钟');
+      final resume = feed.rails.expand((rail) => rail.items).single;
+      expect(resume.episodeLabel, '第12集');
+      expect(resume.history, same(record));
+      expect(record.episodeName, 'S02E12(3.01 GB)');
+    });
+
     test('§2.3 · 续播：继续观看 · 集名 · 剩 M 分钟', () {
       final feed = buildHomeFeed(
         history: [

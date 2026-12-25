@@ -10,7 +10,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-import 'package:webhtv_pc/core/mpv_properties.dart';
+import 'package:webhtv_pc/core/anime4k.dart';
+import 'package:webhtv_pc/core/voice_enhancement.dart';
 import 'package:webhtv_pc/core/player_options.dart';
 import 'package:webhtv_pc/state/app_state.dart';
 import 'package:webhtv_pc/ui/player_context_menu.dart';
@@ -192,6 +193,12 @@ Future<void> _shiftN(WidgetTester tester) async {
   await tester.pump();
 }
 
+Future<void> _closeMenu(WidgetTester tester) async {
+  await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+  await tester.pump();
+  expect(find.byType(PlayerContextMenu), findsNothing);
+}
+
 /// 打开 设置 → 播放参数 里的「缓存」开关，触发一次**整表** mpv 参数写入。
 Future<void> _toggleCache(WidgetTester tester) async {
   if (find.byType(PlayerContextMenu).evaluate().isEmpty) {
@@ -202,7 +209,10 @@ Future<void> _toggleCache(WidgetTester tester) async {
   await tester.pump();
   await tester.tap(find.text('播放参数'));
   await tester.pump();
-  await tester.tap(find.text('缓存'));
+  final cache = find.text('缓存');
+  await tester.ensureVisible(cache);
+  await tester.pump();
+  await tester.tap(cache.hitTestable());
   await tester.pump();
 }
 
@@ -255,7 +265,7 @@ void _pageTest(String description, Future<void> Function(WidgetTester) body) {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump(Duration.zero);
     }
-  // skip 只收 bool；跳过理由见 support/libmpv_guard.dart。
+    // skip 只收 bool；跳过理由见 support/libmpv_guard.dart。
   }, skip: libmpvUnavailableReason != null);
 }
 
@@ -267,6 +277,83 @@ void main() {
       libmpv: Platform.environment['WEBHTV_TEST_LIBMPV'],
     );
   }
+
+  _pageTest(
+    'enhancement menus keep active options separate from future defaults',
+    (tester) async {
+      final h = await _mount(
+        tester,
+        options: const PlayerOptions(audioNormalization: true),
+      );
+      await tester.runAsync(
+        () => h.state.setPlayerOptions(
+          h.state.playerOptions.copyWith(
+            voiceEnhancement: VoiceEnhancementPreset.cinemaDialogue,
+            anime4k: Anime4kPreset.balanced,
+          ),
+        ),
+      );
+      await tester.tapAt(const Offset(300, 260), buttons: kSecondaryButton);
+      await tester.pump();
+      expect(_item(tester, 'voice_enhancement_off').selected, isTrue);
+      expect(_item(tester, 'anime4k_off').selected, isTrue);
+      _item(tester, 'voice_enhancement_light').onSelect!();
+      await _flush(tester);
+      expect(
+        h.media.properties['af'],
+        VoiceEnhancementPreset.light.audioFilter(normalize: true),
+      );
+      expect(_item(tester, 'voice_enhancement_light').selected, isTrue);
+      expect(_item(tester, 'anime4k_off').selected, isTrue);
+      expect(h.state.playerOptions.anime4k, Anime4kPreset.balanced);
+      await _closeMenu(tester);
+      await tester.runAsync(
+        () => h.state.setPlayerOptions(
+          h.state.playerOptions.copyWith(
+            voiceEnhancement: VoiceEnhancementPreset.cinemaDialogue,
+          ),
+        ),
+      );
+      await _shiftN(tester);
+      await _flush(tester);
+      expect(
+        h.media.properties['af'],
+        VoiceEnhancementPreset.light.audioFilter(normalize: false),
+      );
+      expect(
+        h.state.playerOptions.voiceEnhancement,
+        VoiceEnhancementPreset.cinemaDialogue,
+      );
+      await tester.tapAt(const Offset(300, 260), buttons: kSecondaryButton);
+      await tester.pump();
+      await tester.runAsync(() async {
+        final shaderGate = Completer<void>();
+        h.media.nonAfGate = shaderGate;
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 500),
+            shaderGate.complete,
+          ),
+        );
+        _item(tester, 'anime4k_performance').onSelect!();
+      });
+      final shaderWait = Stopwatch()..start();
+      do {
+        await _flush(tester);
+      } while ((h.media.properties['glsl-shaders'] ?? '').isEmpty &&
+          shaderWait.elapsed < const Duration(seconds: 10));
+      expect(
+        h.media.properties['glsl-shaders'],
+        contains('Anime4K_Restore_CNN_S.glsl'),
+      );
+      expect(_item(tester, 'voice_enhancement_light').selected, isTrue);
+      expect(_item(tester, 'anime4k_performance').selected, isTrue);
+      expect(
+        h.state.playerOptions.voiceEnhancement,
+        VoiceEnhancementPreset.cinemaDialogue,
+      );
+    },
+  );
 
   _pageTest('volume submenu toggles real af, checkmark and persisted options', (
     tester,
@@ -313,7 +400,7 @@ void main() {
       expect(f.media.writes, [('af', audioNormalizationAf)]);
       await _openVolume(tester);
       expect(_item(tester, 'audio_normalization').selected, isTrue);
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await _closeMenu(tester);
       await _shiftN(tester);
       await _flush(tester);
       expect(f.state.playerOptions.audioNormalization, isFalse);
@@ -369,6 +456,11 @@ void main() {
       await _toggleCache(tester);
       await tester.pump();
       expect(f.state.playerOptions.cache, isFalse);
+      // 菜单持有焦点时隔离播放器快捷键；关闭并恢复焦点后才触发归一。
+      expect(find.byType(PlayerContextMenu), findsOneWidget);
+      await _shiftN(tester);
+      expect(f.state.playerOptions.audioNormalization, isFalse);
+      await _closeMenu(tester);
       await _shiftN(tester);
       expect(f.state.playerOptions.audioNormalization, isTrue);
       f.media.nonAfGate!.complete();

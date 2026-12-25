@@ -38,14 +38,18 @@ import '../core/person_work_filters.dart';
 import '../core/tmdb_detail_model.dart';
 import '../core/tmdb_identity.dart';
 import '../core/protocol.dart';
+import '../core/source_swap.dart';
 import '../core/tmdb_media.dart';
 import '../services/tmdb_service.dart';
 import 'glass_dialog.dart';
 import 'glass_widgets.dart';
+import 'async_action_feedback.dart';
 import 'shell_navigation.dart';
 import 'poster_image.dart';
 import 'backdrop_scrim.dart';
 import 'common.dart';
+import 'cinematic_title.dart';
+import 'toast.dart';
 import 'detail_control_palette.dart';
 import 'layout_scale.dart';
 import 'tmdb_episode_detail.dart';
@@ -529,6 +533,7 @@ class TmdbDetailSections extends StatelessWidget {
     this.recommendationBottom,
     this.videos = const [],
     this.onPersonTap,
+    this.prefixCastCharacters = true,
     this.onRecommendationTap,
     this.onOpenVideo,
     this.onCopyVideo,
@@ -542,6 +547,7 @@ class TmdbDetailSections extends StatelessWidget {
   final Widget? recommendationBottom;
   final List<TmdbVideo> videos;
   final ValueChanged<TmdbPerson>? onPersonTap;
+  final bool prefixCastCharacters;
   final ValueChanged<TmdbItem>? onRecommendationTap;
   final Future<bool> Function(String url)? onOpenVideo;
   final Future<void> Function(String url)? onCopyVideo;
@@ -587,6 +593,7 @@ class TmdbDetailSections extends StatelessWidget {
               _PeopleWall(
                 people: data.allPeople.take(20).toList(),
                 onTap: onPersonTap,
+                subtitlePrefix: prefixCastCharacters ? '饰演：' : '',
               ),
             ],
             // 制作团队**紧跟演职人员**（用户反馈 2026-10-10：「制作团队应该放在演员
@@ -656,6 +663,7 @@ class TmdbLineSelector extends StatelessWidget {
     this.recentFlag = '',
     this.externalOrigins = const <String, String>{},
     this.externalStatus = const <String, SourceStatus>{},
+    this.lineRoutes = const {},
     this.onSwapSource,
   });
 
@@ -688,6 +696,7 @@ class TmdbLineSelector extends StatelessWidget {
   /// 缺记录时按 [SourceStatus.unknown] 上色——**未知不等于好**，
   /// 与源场「没有采样记录就不假装它可用」同一套口径。
   final Map<String, SourceStatus> externalStatus;
+  final Map<String, SwapLineRoute> lineRoutes;
 
   /// 换源入口的回调；为 `null` 时不渲染行尾按钮。
   ///
@@ -700,6 +709,7 @@ class TmdbLineSelector extends StatelessWidget {
   Widget build(BuildContext context) {
     if (lines.isEmpty) return const SizedBox.shrink();
     final theme = Theme.of(context);
+    final groups = groupSwapLines(lines, lineRoutes);
     final selector = Padding(
       key: const ValueKey('tmdb-line-selector'),
       // 线路与选集**不是**一组：线路是一行，选集是下一区块，所以两者的缝
@@ -725,76 +735,81 @@ class TmdbLineSelector extends StatelessWidget {
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       children: [
-                        for (final line in lines) ...[
-                          Tooltip(
-                            // `message` 是字符串，**不**产生 `Text` widget，
-                            // 因此不会干扰按文本断言的既有门禁。
-                            //
-                            // 优先级：最近播放 > 外部来源 > 线路名。「最近播放」优先
-                            // 是因为它回答的是"我上次看到哪"这个更急的问题；来源
-                            // 已经在色点旁边，不必再抢一次 Tooltip。
-                            message: line.flag == recentFlag
-                                ? '最近播放'
-                                : externalOrigins.containsKey(line.flag)
-                                ? '来自 ${externalOrigins[line.flag]}'
-                                : line.displayName,
-                            child: ChoiceChip(
-                              key: ValueKey('tmdb-line-${line.flag}'),
-                              label: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  // 「最近播放」标记（`design/02` §5）：在标签**前**加
-                                  // 14px 图标。标记**不抢**选中态——用户手动切走后
-                                  // 标记仍在，能切回来。key 挂在 `Icon` 上（不是
-                                  // `ChoiceChip` 上），既有的 `tmdb-line-*` 门禁
-                                  // 按「chip 本身是 ChoiceChip」计数，不受影响。
-                                  if (line.flag == recentFlag) ...[
-                                    Icon(
-                                      Icons.history,
-                                      key: ValueKey(
-                                        'tmdb-line-recent-${line.flag}',
-                                      ),
-                                      size: 14,
-                                    ),
-                                    const SizedBox(width: AppSpace.xs),
-                                  ],
-                                  // 外部来源色点：6px 方点，颜色是站点实测健康态。
-                                  // key 挂在 `Container` 上（不是 `ChoiceChip` 上），
-                                  // 与上面 `tmdb-line-recent-*` 同一套做法——既有
-                                  // `tmdb-line-*` 门禁按「chip 本身是 ChoiceChip」计数。
-                                  if (externalOrigins.containsKey(
-                                    line.flag,
-                                  )) ...[
-                                    Container(
-                                      key: ValueKey(
-                                        'tmdb-line-external-${line.flag}',
-                                      ),
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: sourceStatusColor(
-                                          context,
-                                          externalStatus[line.flag] ??
-                                              SourceStatus.unknown,
+                        for (final group in groups) ...[
+                          if (group.lineFor(selectedFlag) case final line)
+                            Tooltip(
+                              // `message` 是字符串，**不**产生 `Text` widget，
+                              // 因此不会干扰按文本断言的既有门禁。
+                              //
+                              // 优先级：最近播放 > 外部来源 > 线路名。「最近播放」优先
+                              // 是因为它回答的是"我上次看到哪"这个更急的问题；来源
+                              // 已经在色点旁边，不必再抢一次 Tooltip。
+                              message: group.contains(recentFlag)
+                                  ? '最近播放'
+                                  : externalOrigins.containsKey(line.flag)
+                                  ? '来自 ${externalOrigins[line.flag]}'
+                                  : line.displayName,
+                              child: ChoiceChip(
+                                key: ValueKey('tmdb-line-${line.flag}'),
+                                label: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    // 「最近播放」标记（`design/02` §5）：在标签**前**加
+                                    // 14px 图标。标记**不抢**选中态——用户手动切走后
+                                    // 标记仍在，能切回来。key 挂在 `Icon` 上（不是
+                                    // `ChoiceChip` 上），既有的 `tmdb-line-*` 门禁
+                                    // 按「chip 本身是 ChoiceChip」计数，不受影响。
+                                    if (group.contains(recentFlag)) ...[
+                                      Icon(
+                                        Icons.history,
+                                        key: ValueKey(
+                                          'tmdb-line-recent-${line.flag}',
                                         ),
-                                        borderRadius: BorderRadius.circular(2),
+                                        size: 14,
                                       ),
+                                      const SizedBox(width: AppSpace.xs),
+                                    ],
+                                    // 外部来源色点：6px 方点，颜色是站点实测健康态。
+                                    // key 挂在 `Container` 上（不是 `ChoiceChip` 上），
+                                    // 与上面 `tmdb-line-recent-*` 同一套做法——既有
+                                    // `tmdb-line-*` 门禁按「chip 本身是 ChoiceChip」计数。
+                                    if (externalOrigins.containsKey(
+                                      line.flag,
+                                    )) ...[
+                                      Container(
+                                        key: ValueKey(
+                                          'tmdb-line-external-${line.flag}',
+                                        ),
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          color: sourceStatusColor(
+                                            context,
+                                            externalStatus[line.flag] ??
+                                                SourceStatus.unknown,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            2,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: AppSpace.xs),
+                                    ],
+                                    Text(
+                                      group.hasChapters
+                                          ? group.title
+                                          : episodeCounts.containsKey(line.flag)
+                                          ? '${line.displayName}（${episodeCounts[line.flag]} 集）'
+                                          : line.displayName,
                                     ),
-                                    const SizedBox(width: AppSpace.xs),
                                   ],
-                                  Text(
-                                    episodeCounts.containsKey(line.flag)
-                                        ? '${line.displayName}（${episodeCounts[line.flag]} 集）'
-                                        : line.displayName,
-                                  ),
-                                ],
+                                ),
+                                selected: line.flag == selectedFlag,
+                                onSelected: onChanged == null
+                                    ? null
+                                    : (_) => onChanged!.call(line),
                               ),
-                              selected: line.flag == selectedFlag,
-                              onSelected: onChanged == null
-                                  ? null
-                                  : (_) => onChanged!.call(line),
                             ),
-                          ),
                           const SizedBox(width: 8),
                         ],
                       ],
@@ -1762,14 +1777,11 @@ class _HeaderContent extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                data.title,
-                key: const ValueKey('tmdb-detail-title'),
-                style: theme.textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+              CinematicTitle(
+                text: data.title,
+                textKey: const ValueKey('tmdb-detail-title'),
+                scale: CinematicTitleScale.detail,
+                style: theme.textTheme.headlineSmall,
               ),
               if (data.originalTitle.isNotEmpty) ...[
                 const SizedBox(height: 2),
@@ -2528,6 +2540,7 @@ class TmdbEpisodeCardTile extends StatelessWidget {
                   ),
                   Text(
                     [
+                      if (card.chapterName.isNotEmpty) card.chapterName,
                       if (card.fileSizeLabel.isNotEmpty) card.fileSizeLabel,
                       if (card.date.isNotEmpty) card.date,
                       if (card.runtime > 0) '${card.runtime} 分钟',
@@ -2930,12 +2943,14 @@ class _PeopleWall extends StatelessWidget {
   const _PeopleWall({
     required this.people,
     this.onTap,
+    this.subtitlePrefix = '',
     this.keyPrefix = 'tmdb-person',
     this.keyValue = 'tmdb-people-wall',
   });
 
   final List<TmdbPerson> people;
   final ValueChanged<TmdbPerson>? onTap;
+  final String subtitlePrefix;
 
   /// 卡片 key 前缀。
   ///
@@ -2994,7 +3009,9 @@ class _PeopleWall extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                     Text(
-                      person.subtitle,
+                      person.subtitle.isEmpty
+                          ? ''
+                          : '$subtitlePrefix${person.subtitle}',
                       style: theme.textTheme.labelSmall,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -3289,6 +3306,7 @@ class TmdbPersonPage extends StatefulWidget {
     required this.service,
     required this.person,
     this.onOpenItem,
+    this.onOpenItemAsync,
     this.onOpenPhoto,
     this.externalLoader,
     this.photoLoader,
@@ -3305,6 +3323,10 @@ class TmdbPersonPage extends StatefulWidget {
 
   /// 点击作品：进入该作品的 TMDB 详情。
   final ValueChanged<TmdbItem>? onOpenItem;
+
+  /// 点击作品的异步路由准备；上下文由当前人物页提供，便于反馈和取消。
+  final Future<void> Function(BuildContext context, TmdbItem item)?
+  onOpenItemAsync;
 
   /// 点击照片（默认打开内置查看器）。
   final void Function(List<String> urls, String url)? onOpenPhoto;
@@ -3329,6 +3351,22 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
   String _mediaFilter = PersonWorkMedia.all;
   bool _externalUnavailable = false;
   List<String> _extraPhotos = const [];
+
+  Future<void> _openWork(TmdbItem item) async {
+    final open = widget.onOpenItemAsync;
+    if (open == null) return;
+    final feedback = AsyncActionFeedback.begin(context, '正在查找详情：${item.title}');
+    if (feedback == null) return;
+    try {
+      await open(context, item);
+    } catch (_) {
+      if (feedback.isCurrent) {
+        showToast('打开作品详情失败，请稍后重试。', kind: ToastKind.error);
+      }
+    } finally {
+      feedback.close();
+    }
+  }
 
   @override
   void initState() {
@@ -3526,6 +3564,47 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
     );
   }
 
+  Widget _buildPersonFacts(BuildContext context, List<_TmdbPersonFact> facts) {
+    final theme = Theme.of(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const spacing = 16.0;
+        final columns = constraints.maxWidth >= 520 ? 2 : 1;
+        final itemWidth =
+            (constraints.maxWidth - spacing * (columns - 1)) / columns;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: 10,
+          children: [
+            for (final fact in facts)
+              SizedBox(
+                width: fact.fullWidth ? constraints.maxWidth : itemWidth,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      fact.label,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      fact.value,
+                      key: ValueKey('tmdb-person-fact-${fact.id}-value'),
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildContent(BuildContext context) {
     final theme = Theme.of(context);
     final detail = _detail ?? const <String, Object?>{};
@@ -3533,10 +3612,52 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
       detail['biography'],
       widget.person.biography,
     ]);
+    final personName = tmdbFirstNonEmpty([detail['name'], widget.person.name]);
     final department = tmdbFirstNonEmpty([
       detail['known_for_department'],
       widget.person.knownForDepartment,
     ]);
+    final facts = <_TmdbPersonFact>[];
+    if (detail['combined_credits'] is Map || widget.person.isExternal) {
+      facts.add(
+        _TmdbPersonFact(
+          id: 'works',
+          label: '参与作品数',
+          value: '${_workFilters?.all.length ?? _works.length}',
+        ),
+      );
+    }
+    final gender = _tmdbPersonGender(detail['gender']);
+    if (gender != null) {
+      facts.add(_TmdbPersonFact(id: 'gender', label: '性别', value: gender));
+    }
+    final birthday = _tmdbPersonBirthdayInfo(detail);
+    if (birthday.isNotEmpty) {
+      facts.add(
+        _TmdbPersonFact(
+          id: 'birthday',
+          label: _tmdbPersonText(detail['deathday']).isEmpty ? '生日' : '生卒',
+          value: birthday,
+        ),
+      );
+    }
+    final birthplace = _tmdbPersonText(detail['place_of_birth']);
+    if (birthplace.isNotEmpty) {
+      facts.add(
+        _TmdbPersonFact(id: 'birthplace', label: '出生地', value: birthplace),
+      );
+    }
+    final aliases = _tmdbPersonAliases(detail['also_known_as'], personName);
+    if (aliases.isNotEmpty) {
+      facts.add(
+        _TmdbPersonFact(
+          id: 'aliases',
+          label: '又名',
+          value: aliases.join('、'),
+          fullWidth: true,
+        ),
+      );
+    }
     return Material(
       type: MaterialType.transparency,
       child: ListView(
@@ -3566,7 +3687,7 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      tmdbFirstNonEmpty([detail['name'], widget.person.name]),
+                      personName,
                       key: const ValueKey('tmdb-person-name'),
                       style: theme.textTheme.headlineSmall,
                     ),
@@ -3574,12 +3695,9 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
                       const SizedBox(height: 6),
                       Text(department, style: theme.textTheme.bodyMedium),
                     ],
-                    if (widget.person.subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        widget.person.subtitle,
-                        style: theme.textTheme.bodySmall,
-                      ),
+                    if (facts.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      _buildPersonFacts(context, facts),
                     ],
                   ],
                 ),
@@ -3701,13 +3819,14 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
                   final key = work.item.identity?.key ?? 'work-$index';
                   return InkWell(
                     key: ValueKey('tmdb-person-work-$key'),
-                    onTap:
-                        work.item.identity == null &&
-                            widget.onSearchTitle != null
+                    onTap: widget.onOpenItemAsync != null
+                        ? () => unawaited(_openWork(work.item))
+                        : widget.onOpenItem != null
+                        ? () => widget.onOpenItem!(work.item)
+                        : work.item.identity == null &&
+                              widget.onSearchTitle != null
                         ? () => widget.onSearchTitle!(work.item.title)
-                        : widget.onOpenItem == null
-                        ? null
-                        : () => widget.onOpenItem!(work.item),
+                        : null,
                     borderRadius: BorderRadius.circular(8),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -3742,4 +3861,95 @@ class _TmdbPersonPageState extends State<TmdbPersonPage> {
       ),
     );
   }
+}
+
+class _TmdbPersonFact {
+  const _TmdbPersonFact({
+    required this.id,
+    required this.label,
+    required this.value,
+    this.fullWidth = false,
+  });
+
+  final String id;
+  final String label;
+  final String value;
+  final bool fullWidth;
+}
+
+String? _tmdbPersonGender(Object? value) {
+  final code = value is num
+      ? value.toInt()
+      : int.tryParse(value?.toString() ?? '');
+  return switch (code) {
+    1 => '女',
+    2 => '男',
+    3 => '非二元',
+    _ => null,
+  };
+}
+
+String _tmdbPersonBirthdayInfo(Map<String, Object?> detail) {
+  final birthdayText = _tmdbPersonText(detail['birthday']);
+  if (birthdayText.isEmpty) return '';
+
+  final birthday = _tmdbPersonDate(birthdayText);
+  final deathdayText = _tmdbPersonText(detail['deathday']);
+  final deathday = _tmdbPersonDate(deathdayText);
+  if (birthday == null) {
+    return deathdayText.isEmpty
+        ? birthdayText
+        : '$birthdayText – $deathdayText';
+  }
+
+  final formattedBirthday = _formatTmdbPersonDate(birthday);
+  if (deathdayText.isNotEmpty) {
+    if (deathday == null) return '$formattedBirthday – $deathdayText';
+    final age = _tmdbPersonAgeAt(birthday, deathday);
+    final ageLabel = age == null ? '' : '（享年 $age 岁）';
+    return '$formattedBirthday – ${_formatTmdbPersonDate(deathday)}$ageLabel';
+  }
+
+  final age = _tmdbPersonAgeAt(birthday, DateTime.now());
+  return '$formattedBirthday${age == null ? '' : '（$age 岁）'}';
+}
+
+DateTime? _tmdbPersonDate(String value) {
+  final match = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(value);
+  if (match == null) return null;
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  final date = DateTime(year, month, day);
+  if (date.year != year || date.month != month || date.day != day) return null;
+  return date;
+}
+
+int? _tmdbPersonAgeAt(DateTime birthday, DateTime date) {
+  var age = date.year - birthday.year;
+  if (date.month < birthday.month ||
+      (date.month == birthday.month && date.day < birthday.day)) {
+    age--;
+  }
+  return age < 0 ? null : age;
+}
+
+String _formatTmdbPersonDate(DateTime date) =>
+    '${date.year} 年 ${date.month.toString().padLeft(2, '0')} 月 ${date.day.toString().padLeft(2, '0')} 日';
+
+String _tmdbPersonText(Object? value) => value is String ? value.trim() : '';
+
+List<String> _tmdbPersonAliases(Object? value, String personName) {
+  if (value is! List) return const [];
+  final currentName = personName.trim().toLowerCase();
+  final seen = <String>{};
+  if (currentName.isNotEmpty) seen.add(currentName);
+  final aliases = <String>[];
+  for (final item in value) {
+    if (item is! String) continue;
+    final alias = item.trim();
+    if (alias.isEmpty || !seen.add(alias.toLowerCase())) continue;
+    aliases.add(alias);
+  }
+  return aliases;
 }

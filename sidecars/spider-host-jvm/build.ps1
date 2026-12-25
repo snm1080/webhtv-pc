@@ -5,8 +5,8 @@
 #
 # 设计原则：
 #   - **第三方依赖已入库、构建仍不需要联网**：dex 转译需要 dex2jar 2.4.28 闭包（13 个 jar）
-#     与 4 个站源常用库（gson / org.json / okhttp / okio），合计约 2.5 MiB、全部 Apache-2.0
-#     或 Public Domain（明细见 lib/THIRD-PARTY-NOTICES.md）。这些 jar 随仓库入库，构建只用
+#     与 6 个站源常用库（gson / org.json / okhttp / okio / sqlite-jdbc / Chicory WASM），合计约 15.1 MiB，
+#     许可包括 Apache-2.0 / MIT / Public Domain（明细见 lib/THIRD-PARTY-NOTICES.md）。这些 jar 随仓库入库，构建只用
 #     JDK 自带的 javac/jar，不下载 Gradle/Maven 依赖（§20.5「不依赖开发机上的 PATH、HOME
 #     或预装 libmpv」）；
 #   - 编译中间产物落在 .build/（已 gitignore），构建后自动清理，只留 host.jar；
@@ -22,7 +22,7 @@
 param(
     [switch]$Clean,
     [int]$Release = 17,
-    # 首次播种 lib/ 时从哪里取 jar：该目录下应有 13 个 dex2jar/asm jar 与 lib/ 子目录（4 个三方 jar）。
+    # 首次播种 lib/ 时从哪里取 jar：该目录下应有 13 个 dex2jar/asm jar 与 lib/ 子目录（6 个三方 jar）。
     # lib/ 齐全时本参数不生效。
     [string]$DepsSource = ''
 )
@@ -34,6 +34,10 @@ $SrcDir = Join-Path $Here 'src'
 # URLClassLoader 以宿主 loader 为父，垫片在 host.jar 里父加载器就能看到，站源经父委派即可
 # 解析 android.* / com.github.catvod.crawler.*，不必把垫片目录加进站源类路径。
 $ShimDir = Join-Path $Here 'src-android-shim\src'
+# Android 类型面（自动生成，勿手改）：payload 引用到的每个 android.* 类型都要能解析，
+# 否则 JVM 校验器直接拒载（VerifyError / NoClassDefFoundError），站点表现为「首页 0 条目」。
+# 生成器在 tools/gen-android-typeface/，用法见 README §7.1。
+$TypefaceDir = Join-Path $Here 'src-android-typeface'
 $LibDir = Join-Path $Here 'lib'
 $BuildDir = Join-Path $Here '.build'
 $ClassesDir = Join-Path $BuildDir 'classes'
@@ -65,10 +69,13 @@ $Dependencies = [ordered]@{
     'dex-translator.jar'= 122028
     'dex-writer.jar'    = 103930
     # 第三方库
+    'chicory-runtime-android.jar' = 361606
     'gson-2.11.0.jar'   = 298435
     'json-20240303.jar' = 78332
     'okhttp-3.14.9.jar' = 430488
     'okio-1.17.6.jar'   = 92255
+    # aowu-shinidie 载荷的 SQLiteDatabase 桌面实现（JDBC）
+    'sqlite-jdbc-3.41.2.2.jar' = 12851127
 }
 
 # ---------------------------------------------------------------- JDK 17+
@@ -177,6 +184,11 @@ foreach ($name in $Dependencies.Keys) {
 $noticeFile = Join-Path $LibDir 'THIRD-PARTY-NOTICES.md'
 if (-not (Test-Path $noticeFile)) { throw 'lib/THIRD-PARTY-NOTICES.md 缺失（许可登记必须随包分发）' }
 $noticeText = Get-Content -Path $noticeFile -Raw -Encoding utf8
+$chicoryPath = Join-Path $LibDir 'chicory-runtime-android.jar'
+$chicoryHash = (Get-FileHash -Algorithm SHA256 -Path $chicoryPath).Hash.ToLowerInvariant()
+if ($chicoryHash -ne '48d61c7a0a7830eddbf20f3cd5fd14862b030260d7f4814a450b5afdbd143d90') {
+    throw "lib/chicory-runtime-android.jar SHA-256 不符：$chicoryHash"
+}
 $unlisted = @($Dependencies.Keys | Where-Object { $noticeText -notmatch [regex]::Escape($_) })
 if ($unlisted.Count -gt 0) {
     throw "lib/THIRD-PARTY-NOTICES.md 未登记：$($unlisted -join ', ')"
@@ -186,14 +198,15 @@ Write-Host "OK lib/ 就位 jars=$($Dependencies.Count) total=$([math]::Round($to
 
 # ---------------------------------------------------------------- 编译
 
-# 两个源目录一起编：宿主（src）与 Android 垫片（src-android-shim），垫片随 host.jar 分发。
+# 三个源目录一起编：宿主（src）、Android 手写垫片（src-android-shim）、
+# Android 类型面（src-android-typeface）。后两者随 host.jar 分发。
 $sources = @()
-foreach ($dir in @($SrcDir, $ShimDir)) {
+foreach ($dir in @($SrcDir, $ShimDir, $TypefaceDir)) {
     if (-not (Test-Path $dir)) { throw "源目录缺失：$dir" }
     $sources += Get-ChildItem -Path $dir -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
 }
 if (-not $sources -or $sources.Count -eq 0) {
-    throw "未在 $SrcDir / $ShimDir 找到任何 .java 源文件。"
+    throw "未在 $SrcDir / $ShimDir / $TypefaceDir 找到任何 .java 源文件。"
 }
 
 if (Test-Path $ClassesDir) { Remove-Item -Recurse -Force $ClassesDir }
@@ -258,6 +271,10 @@ try {
         'android/content/Context.class',
         'android/content/WebhtvContext.class',
         'android/database/Cursor.class',
+        'android/database/sqlite/SQLiteDatabase.class',
+        'android/content/ContentValues.class',
+        'com/github/catvod/spider/MyCrypto.class',
+        'com/github/catvod/spider/NativeAmns.class',
         'android/text/TextUtils.class',
         'android/util/Base64.class',
         'android/util/Pair.class',
@@ -277,17 +294,34 @@ try {
         'android/content/DialogInterface$OnCancelListener.class',
         'android/content/DialogInterface$OnDismissListener.class',
         'com/github/catvod/crawler/Spider.class',
+        'com/github/catvod/wasm/WasmRuntime.class',
         'com/github/catvod/Proxy.class',
         'webhtv/spider/SpiderProxyHttpServer.class',
         # 加固壳入口（壳 jar 当 index.jar + 同目录 payload.jar）靠这个类盖住壳里的
         # native 版本 DexNative：站源加载器是 parent-first，只有 host.jar 里真有这个类，
         # 壳的 getLoader/getSpider/proxyInvoke 才会落到纯 Java 实现上。缺了它，壳站点
         # 会在 UnsatisfiedLinkError 里被自己的 catch 吞成「首页 0 条目」。
-        'com/github/catvod/spider/DexNative.class'
+        'com/github/catvod/spider/DexNative.class',
+        # 类型面（src-android-typeface）关键项：不是「要用它们」，而是 payload 的类在
+        # 校验器里会解析到它们。缺一个就是整批站点不可用，因此挑代表逐条断言。
+        'android/content/ContextWrapper.class',
+        'android/app/Dialog.class',
+        'android/app/AlertDialog.class',
+        'android/widget/LinearLayout.class',
+        'android/widget/TextView.class',
+        'android/widget/ScrollView.class',
+        'android/view/ViewGroup$MarginLayoutParams.class',
+        'android/graphics/drawable/GradientDrawable.class'
     )
     foreach ($shim in $shimClasses) {
         if ($null -eq $archive.GetEntry($shim)) { throw "host.jar 缺少垫片类 $shim" }
     }
+    $chicory = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $LibDir 'chicory-runtime-android.jar'))
+    try {
+        if ($null -eq $chicory.GetEntry('com/dylibso/chicory/runtime/Instance.class')) {
+            throw 'lib/chicory-runtime-android.jar 缺少 com.dylibso.chicory.runtime.Instance'
+        }
+    } finally { $chicory.Dispose() }
 } finally {
     $archive.Dispose()
 }

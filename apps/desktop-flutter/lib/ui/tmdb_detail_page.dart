@@ -16,16 +16,23 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/scheduler.dart';
 
 import '../core/app_error.dart';
 import '../core/detail_ratings.dart';
 import '../core/detail_recommendation.dart';
+import '../core/external_meta.dart';
+import '../core/meta_pipeline.dart';
+import '../core/meta_source.dart';
+import '../core/related_videos.dart';
 import '../core/playback_platform.dart';
 import '../core/tmdb_detail_model.dart';
 import '../core/tmdb_identity.dart';
+import '../core/tmdb_match_policy.dart';
 import '../core/tmdb_media.dart';
 import '../services/detail_rating_service.dart';
+import '../services/external_meta_service.dart';
 import '../services/tmdb_service.dart';
 import '../services/ui_preferences_store.dart';
 import '../state/detail_ratings_state.dart';
@@ -48,13 +55,18 @@ class TmdbDetailPage extends StatefulWidget {
     super.key,
     required this.service,
     required this.identity,
+    this.externalMeta,
     this.initialItem,
     this.onSearchSource,
     this.onOpenVideo,
     this.onCopyVideo,
     this.ratingService,
     this.omdbApiKey = '',
+    this.mdblistApiKey = '',
+    this.ratingSourceOrder,
+    this.ratingMode = MetaFieldMode.aggregate,
     this.onOpenItem,
+    this.onOpenItemAsync,
     this.initialViewMode = UiEpisodeViewMode.fallback,
     this.onViewModeChanged,
     this.aiRecommendations,
@@ -64,6 +76,7 @@ class TmdbDetailPage extends StatefulWidget {
   });
 
   final TmdbService service;
+  final ExternalMetaService? externalMeta;
 
   /// 底部推荐行的依赖（AppState 注入）；为空时本页自建一份最小组件
   /// （仅 service + 默认缓存目录），保持既有构造调用方不用改。
@@ -85,12 +98,19 @@ class TmdbDetailPage extends StatefulWidget {
   final Future<bool> Function(String url)? onOpenVideo;
   final Future<void> Function(String url)? onCopyVideo;
 
-  /// 外部评分服务与 OMDb Key（本页不持有 AppState，沿用同一套依赖注入）。
+  /// 外部评分服务、API Key 与展示规则（本页不持有 AppState，沿用同一套依赖注入）。
   final DetailRatingService? ratingService;
   final String omdbApiKey;
+  final String mdblistApiKey;
+  final List<RatingSource>? ratingSourceOrder;
+  final MetaFieldMode ratingMode;
 
   /// 相关推荐 / 人物作品点击（默认在当前页内继续打开 TMDB 详情）。
   final ValueChanged<TmdbItem>? onOpenItem;
+
+  /// 人物作品跳转，可保留发起该操作的人物页上下文。
+  final Future<void> Function(BuildContext context, TmdbItem item)?
+  onOpenItemAsync;
 
   /// 选集视图模式的**初值**（`grid` / `list`，已归一化）。
   ///
@@ -141,6 +161,8 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
   late bool _episodeGridMode = widget.initialViewMode == UiEpisodeViewMode.grid;
 
   int _generation = 0;
+  int _videoGeneration = 0;
+  MetaFieldRule? _videoRule;
   bool _disposed = false;
 
   @override
@@ -154,13 +176,23 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
 
   /// 评分标签与页尾外链共用这一份查询。
   DetailRatingsController? _ratingsController;
+  String? _ratingsOptionsKey;
+
+  String _currentRatingsOptionsKey() =>
+      '${widget.omdbApiKey.length}:${widget.omdbApiKey}|'
+      '${widget.mdblistApiKey.length}:${widget.mdblistApiKey}|'
+      '${widget.ratingSourceOrder?.map((source) => source.key).join(',') ?? '*'}';
 
   DetailRatings _syncRatings(DetailRatingRequest request) {
     final controller = _ratingsController ??= DetailRatingsController(
       service: widget.ratingService!,
       omdbApiKey: () => widget.omdbApiKey,
+      mdblistApiKey: () => widget.mdblistApiKey,
     )..addListener(_onRatingsChanged);
-    if (controller.requestKey != request.cacheKey) {
+    final optionsKey = _currentRatingsOptionsKey();
+    if (controller.requestKey != request.cacheKey ||
+        _ratingsOptionsKey != optionsKey) {
+      _ratingsOptionsKey = optionsKey;
       controller.begin(request);
       unawaited(controller.load());
     }
@@ -180,6 +212,27 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
   }
 
   @override
+  void didUpdateWidget(covariant TmdbDetailPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ratingService != widget.ratingService) {
+      _ratingsController?.dispose();
+      _ratingsController = null;
+      _ratingsOptionsKey = null;
+    } else if (oldWidget.omdbApiKey != widget.omdbApiKey ||
+        oldWidget.mdblistApiKey != widget.mdblistApiKey ||
+        !listEquals(oldWidget.ratingSourceOrder, widget.ratingSourceOrder)) {
+      _ratingsOptionsKey = null;
+    }
+    if (oldWidget.identity != widget.identity ||
+        oldWidget.service != widget.service) {
+      unawaited(_load());
+    } else if (_data != null &&
+        (oldWidget.externalMeta != widget.externalMeta ||
+            !_sameVideoRule(_videoRule, _currentVideoRule))) {
+      unawaited(_loadVideos(_generation, _selectedSeason));
+    }
+  }
+
   @override
   void dispose() {
     _backdropReadiness.dispose();
@@ -191,16 +244,22 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
     }
     _disposed = true;
     _generation++;
+    _videoGeneration++;
     super.dispose();
   }
 
   Future<void> _load() async {
     if (_disposed) return;
-    _generation++;
-    final generation = _generation;
+    final generation = ++_generation;
+    _videoGeneration++;
     setState(() {
       _phase = TmdbLoadPhase.loading;
       _error = null;
+      _data = widget.initialItem == null
+          ? null
+          : TmdbDetailData.fromItem(widget.initialItem!);
+      _episodeCards = const [];
+      _videos = const [];
     });
     try {
       final snapshot =
@@ -237,9 +296,9 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
         _phase = TmdbLoadPhase.ready;
       });
       if (selected >= 0) {
-        await _loadEpisodes(generation, selected);
+        unawaited(_loadEpisodes(generation, selected));
       }
-      await _loadVideos(generation, selected);
+      unawaited(_loadVideos(generation, selected));
     } on TmdbCancelledException {
       if (_disposed || generation != _generation) return;
       setState(() => _phase = TmdbLoadPhase.idle);
@@ -289,19 +348,96 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
     }
   }
 
-  Future<void> _loadVideos(int generation, int season) async {
-    final item = widget.initialItem;
-    if (item == null) return;
-    try {
-      final videos = await widget.service.videos(
-        item,
-        seasonNumber: season >= 0 ? season : null,
+  MetaFieldRule get _currentVideoRule {
+    final external = widget.externalMeta;
+    if (external == null) {
+      return const MetaFieldRule(
+        field: MetaField.videos,
+        mode: MetaFieldMode.priority,
+        order: [MetaSourceKind.tmdb],
       );
-      if (_disposed || generation != _generation) return;
-      setState(() => _videos = videos);
-    } catch (_) {
-      if (_disposed || generation != _generation) return;
-      setState(() => _videos = const []);
+    }
+    final rule = external.pipeline.ruleOf(MetaField.videos);
+    return external.isEnabled
+        ? rule
+        : rule.copyWith(
+            order: rule.order
+                .where((source) => source == MetaSourceKind.tmdb)
+                .toList(),
+          );
+  }
+
+  static bool _sameVideoRule(MetaFieldRule? a, MetaFieldRule b) =>
+      a != null && a.mode == b.mode && listEquals(a.order, b.order);
+
+  Future<void> _loadVideos(int generation, int season) async {
+    final data = _data;
+    if (data == null || _disposed || generation != _generation) return;
+    final request = ++_videoGeneration;
+    final rule = _currentVideoRule;
+    _videoRule = rule;
+    final external = widget.externalMeta;
+    final service = widget.service;
+    final item = TmdbItem(
+      tmdbId: widget.identity.tmdbId,
+      mediaType: widget.identity.mediaType,
+      title: data.title,
+    );
+    final isAnimationGenre = data.genres.any((g) {
+      final lower = g.toLowerCase();
+      return lower.contains('动画') ||
+          lower.contains('動畫') ||
+          lower.contains('animation');
+    });
+    final query = MetaQuery(
+      title: data.title,
+      aliases: [data.originalTitle],
+      year: int.tryParse(data.yearLabel) ?? 0,
+      isTv: data.isTv,
+      episodeCount: data.episodeCount,
+      sourceKind: isAnimationGenre
+          ? SourceKind.animation
+          : (data.genres.isNotEmpty
+                ? SourceKind.liveAction
+                : SourceKind.unknown),
+    );
+    var douban = const <TmdbVideo>[];
+    var tmdb = const <TmdbVideo>[];
+    bool current() =>
+        !_disposed && generation == _generation && request == _videoGeneration;
+    setState(() => _videos = const []);
+
+    Future<void> load(MetaSourceKind source) async {
+      if (!current()) return;
+      var videos = const <TmdbVideo>[];
+      try {
+        videos = switch (source) {
+          MetaSourceKind.douban =>
+            await external?.doubanVideos(query) ?? const [],
+          MetaSourceKind.tmdb => await service.videos(
+            item,
+            seasonNumber: season >= 0 ? season : null,
+          ),
+          _ => const [],
+        };
+      } catch (_) {
+        // 每个来源独立失败，不清除已取得的其他来源。
+      }
+      if (!current()) return;
+      if (source == MetaSourceKind.douban) douban = videos;
+      if (source == MetaSourceKind.tmdb) tmdb = videos;
+      setState(() {
+        _videos = selectRelatedVideos(rule, douban: douban, tmdb: tmdb);
+      });
+    }
+
+    if (rule.mode == MetaFieldMode.priority) {
+      for (final source in rule.order) {
+        await load(source);
+        if (!current() || _videos.isNotEmpty) break;
+      }
+    } else {
+      await Future.wait(rule.order.map(load));
     }
   }
 
@@ -315,7 +451,8 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
       _selectedSeason = season;
       _episodeCards = const [];
     });
-    await _loadEpisodes(_generation, season);
+    unawaited(_loadEpisodes(_generation, season));
+    await _loadVideos(_generation, season);
   }
 
   /// 默认选中季度：优先第一个**正片**季度（特别篇不作为默认）。
@@ -470,7 +607,12 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
         bottom: ShellNavigationPage.bottomInsetOf(context),
       ),
       child: TmdbDetailView(
-        ratingTags: DetailRatingTags(ratings: ratings, tmdbRating: data.rating),
+        ratingTags: DetailRatingTags(
+          ratings: ratings,
+          tmdbRating: data.rating,
+          sourceOrder: widget.ratingSourceOrder,
+          mode: widget.ratingMode,
+        ),
         // 图片由上面的固定背景负责，视图内部不再画（否则重复解码，
         // 且两层同图不同框比会在交界处错位）。
         paintBackdrop: false,
@@ -515,11 +657,18 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
         onEpisodeLongPress: (_, card) => showTmdbEpisodeDetails(
           context,
           card: card,
+          ratingService: widget.ratingService,
+          omdbApiKey: widget.omdbApiKey,
+          mdblistApiKey: widget.mdblistApiKey,
+          ratingSourceOrder: widget.ratingSourceOrder,
+          ratingMode: widget.ratingMode,
           recommendationDependencies: _recommendationsDependencies,
           onSearchTitle: widget.onSearchTitle,
           onSearchSource: widget.onSearchSource,
           onOpenItem: _openItem,
+          onOpenItemAsync: widget.onOpenItemAsync,
           service: widget.service,
+          externalMeta: widget.externalMeta,
           item: TmdbItem(
             tmdbId: widget.identity.tmdbId,
             mediaType: widget.identity.mediaType,
@@ -539,6 +688,7 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
         ratingLinks: DetailRatingsSection(
           request: ratingRequest,
           ratings: ratings,
+          sourceOrder: widget.ratingSourceOrder,
           onOpen: widget.onOpenVideo,
           onCopy: widget.onCopyVideo,
           keyPrefix: 'tmdb-only-ratings',
@@ -565,35 +715,55 @@ class _TmdbDetailPageState extends State<TmdbDetailPage> {
         builder: (_) => TmdbPersonPage(
           service: widget.service,
           person: person,
-          onOpenItem: (item) => _openItem(item),
+          onOpenItemAsync: (actionContext, item) async {
+            final openWithContext = widget.onOpenItemAsync;
+            if (openWithContext != null) {
+              await openWithContext(actionContext, item);
+              return;
+            }
+            final external = widget.onOpenItem;
+            if (external != null) {
+              external(item);
+              return;
+            }
+            _openItem(item, actionContext: actionContext);
+          },
         ),
       ),
     );
   }
 
-  void _openItem(TmdbItem item) {
-    final identity = item.identity;
-    if (identity == null) return;
+  void _openItem(TmdbItem item, {BuildContext? actionContext}) {
     final external = widget.onOpenItem;
     if (external != null) {
       external(item);
       return;
     }
-    Navigator.of(context).push(
+    final identity = item.identity;
+    if (identity == null) {
+      widget.onSearchTitle?.call(item.title);
+      return;
+    }
+    Navigator.of(actionContext ?? context).push(
       MaterialPageRoute<void>(
         builder: (_) => TmdbDetailPage(
           service: widget.service,
+          externalMeta: widget.externalMeta,
           identity: identity,
           initialItem: item,
           // 二级页沿用同一份评分服务与 Key：再 new 一个会让同一部作品查两次。
           ratingService: widget.ratingService,
           omdbApiKey: widget.omdbApiKey,
+          mdblistApiKey: widget.mdblistApiKey,
+          ratingSourceOrder: widget.ratingSourceOrder,
+          ratingMode: widget.ratingMode,
           recommendationDependencies: _recommendationsDependencies,
           onSearchTitle: widget.onSearchTitle,
           onSearchSource: widget.onSearchSource,
           onOpenVideo: widget.onOpenVideo,
           onCopyVideo: widget.onCopyVideo,
           onOpenItem: widget.onOpenItem,
+          onOpenItemAsync: widget.onOpenItemAsync,
           // 页内继续打开下一部作品时沿用当前视图模式，并把写盘能力继续往下传：
           // 否则用户在二级页切换后偏好不会落盘，返回后又被初值覆盖。
           initialViewMode: _episodeGridMode

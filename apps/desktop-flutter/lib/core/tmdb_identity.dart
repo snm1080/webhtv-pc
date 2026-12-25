@@ -97,6 +97,7 @@ class TmdbIdentity {
 /// **PC 端不填充** `doubanRating` / `recommendationReason` / `personal*`（`00` §4.3）。
 class TmdbItem {
   const TmdbItem({
+    this.externalIdentityKey,
     required this.tmdbId,
     required this.mediaType,
     required this.title,
@@ -129,6 +130,9 @@ class TmdbItem {
   final String originCountry;
   final List<int> genreIds;
   final String? department;
+
+  /// 推荐与人物作品的外部来源键（如 douban:movie:123），不作为 TMDB ID。
+  final String? externalIdentityKey;
 
   TmdbIdentity? get identity => TmdbIdentity.of(mediaType, tmdbId);
 
@@ -213,6 +217,7 @@ class TmdbItem {
   }
 
   TmdbItem copyWith({
+    String? externalIdentityKey,
     String? title,
     String? subtitle,
     String? overview,
@@ -227,6 +232,7 @@ class TmdbItem {
     String? department,
   }) {
     return TmdbItem(
+      externalIdentityKey: externalIdentityKey ?? this.externalIdentityKey,
       tmdbId: tmdbId,
       mediaType: mediaType,
       title: title ?? this.title,
@@ -687,6 +693,46 @@ class TmdbMatchCache {
     return true;
   }
 
+  /// 按读取顺序记录被拒的自动证据，不包含手动、其他作品或后续写入。
+  /// 只记录此 site/vod 的自动结论；全局标题域保留并由新结论维护冲突状态。
+  void Function() prepareAutomaticDiscard(
+    String siteKey,
+    String vodId,
+    String sourceTitle,
+    bool Function(TmdbMatchRecord) rejects, {
+    bool preserveGlobalTitle = false,
+  }) {
+    if (siteKey.isEmpty || vodId.isEmpty) return () {};
+    final observed = <String, TmdbMatchRecord>{};
+    final normalized = TmdbCacheKey.normalizeSourceTitle(sourceTitle);
+    final scopedKey = TmdbCacheKey.scoped(siteKey, vodId, normalized);
+    for (final key in [
+      scopedKey,
+      if (normalized.isNotEmpty) TmdbCacheKey.entry(siteKey, vodId),
+      if (!preserveGlobalTitle &&
+          normalized.isNotEmpty &&
+          !_conflicts.contains(normalized))
+        TmdbCacheKey.title(normalized),
+    ]) {
+      final record = _entries[key];
+      if (record == null ||
+          (key != scopedKey && !_isCompatible(record, normalized))) {
+        continue;
+      }
+      if (record.isManual || !rejects(record)) break;
+      observed[key] = record;
+    }
+    return () {
+      for (final entry in observed.entries) {
+        if (identical(_entries[entry.key], entry.value)) {
+          _entries.remove(entry.key);
+        }
+      }
+    };
+  }
+
+
+
   /// 移除一个条目的全部键（`01` §2.5 媒体重新匹配时使用）。
   bool remove(String siteKey, String vodId) {
     if (siteKey.isEmpty || vodId.isEmpty) return false;
@@ -707,11 +753,12 @@ class TmdbMatchCache {
   ///
   /// - 同身份 → 覆盖；
   /// - 手动 vs 自动 → 手动优先，自动不得覆盖手动；
-  /// - 手动 vs 手动且身份不同 → 记冲突。
+  /// - 同一标题域出现不同身份 → 保留标题域并记冲突，禁止跨站自动借用。
   void _putTitle(String normalizedTitle, TmdbMatchRecord record) {
     final key = TmdbCacheKey.title(normalizedTitle);
     if (key.isEmpty) return;
     final cached = _entries[key];
+    if (cached?.isManual == true && !record.isManual) return;
     if (cached == null || cached.sameIdentity(record)) {
       _entries[key] = record;
       _conflicts.remove(normalizedTitle);
@@ -720,10 +767,6 @@ class TmdbMatchCache {
     if (record.isManual && !cached.isManual) {
       _entries[key] = record;
       _conflicts.remove(normalizedTitle);
-      return;
-    }
-    if (cached.isManual && !record.isManual) {
-      // 保留手动结论，别让自动猜测把它冲掉。
       return;
     }
     // 两个都是手动且身份不同 → 真正的同名歧义。

@@ -11,6 +11,8 @@
 /// - TMDB 失败只影响 TMDB 区块（`04` §3.4）。
 library;
 
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../core/app_error.dart';
@@ -39,6 +41,8 @@ class TmdbState extends ChangeNotifier {
     required TmdbSeasonService seasonService,
     required TmdbEnrichmentService enrichmentService,
     bool Function()? isCurrentRun,
+    bool Function()? videosEnabled,
+    bool Function()? deferVideoRequests,
     void Function(String siteKey, String vodId, TmdbItem item)? onMatched,
   }) : _config = config,
        _service = service,
@@ -46,6 +50,8 @@ class TmdbState extends ChangeNotifier {
        _seasonService = seasonService,
        _enrichmentService = enrichmentService,
        _isCurrentRun = isCurrentRun ?? _alwaysCurrent,
+       _videosEnabled = videosEnabled ?? _alwaysCurrent,
+       _deferVideoRequests = deferVideoRequests ?? (() => false),
        _onMatched = onMatched;
 
   static bool _alwaysCurrent() => true;
@@ -54,6 +60,8 @@ class TmdbState extends ChangeNotifier {
   ///
   /// 用于「返回列表 → 点另一部剧」时丢弃迟到的 TMDB 响应（`04` §2.2）。
   final bool Function() _isCurrentRun;
+  final bool Function() _videosEnabled;
+  final bool Function() _deferVideoRequests;
 
   /// 匹配命中后的回调（`AppState` 用它把身份回写到历史行）。
   ///
@@ -90,6 +98,7 @@ class TmdbState extends ChangeNotifier {
   /// (季, 集) 上，必须拿到**每一季**的完整列表才判断得了「这一集落在哪一季」。
   /// 它属**作品维度**（不随线路/选季变化），因此只在换作品时清空。
   Map<int, List<TmdbEpisode>> _episodesBySeason = const {};
+  final _pendingSeasons = <int, Future<List<TmdbEpisode>>>{};
 
   /// 本次加载的站点是否为**导航源**（`site.indexs == 1`）。
   ///
@@ -101,10 +110,15 @@ class TmdbState extends ChangeNotifier {
   List<TmdbPerson> _creators = const [];
   List<TmdbItem> _recommendations = const [];
   List<TmdbVideo> _videos = const [];
+  int _videosRequest = 0;
+  int _videoPipelineGeneration = -1;
+  bool _videoRequestInFlight = false;
+  int _videoFallbackGeneration = -1;
   List<String> _photos = const [];
   bool _busy = false;
 
   int _generation = 0;
+  int? _allSeasonsInFlightGeneration;
   int _metadataGeneration = 0;
   int _configId = 0;
   String _siteKey = '';
@@ -153,7 +167,19 @@ class TmdbState extends ChangeNotifier {
   List<TmdbPerson> get cast => _cast;
   List<TmdbPerson> get creators => _creators;
   List<TmdbItem> get recommendations => _recommendations;
-  List<TmdbVideo> get videos => _videos;
+  List<TmdbVideo> get videos => _videosEnabled() ? _videos : const [];
+
+  bool get videosPending =>
+      _videosEnabled() &&
+      _valid(_generation) &&
+      (_videoRequestInFlight ||
+          (_videoPipelineGeneration == _generation &&
+              _phase != TmdbLoadPhase.disabled));
+
+  bool get videoRequestsDeferred =>
+      _videosEnabled() &&
+      _deferVideoRequests() &&
+      _videoFallbackGeneration != _generation;
   List<String> get photos => _photos;
   bool get busy => _busy;
   int get generation => _generation;
@@ -435,12 +461,17 @@ class TmdbState extends ChangeNotifier {
     String siteName = '',
     int requestSeason = -1,
     bool keepTitleData = false,
+    bool keepLineData = false,
     bool navSource = false,
     TmdbMatchRecord? manualRecord,
+    bool scheduleVideos = false,
   }) {
     if (_disposed) return _generation;
     _generation++;
     _metadataGeneration++;
+    _videoFallbackGeneration = -1;
+    _videoPipelineGeneration = scheduleVideos ? _generation : -1;
+    _videoRequestInFlight = false;
     _configId = configId;
     _siteKey = siteKey;
     _vodId = vodId;
@@ -459,14 +490,20 @@ class TmdbState extends ChangeNotifier {
       _matchResult = null;
       _clearWorkScoped();
     }
-    _episodes = const [];
-    _availableSeasons = const [];
-    _selectedSeason = requestSeason;
+    final preserveLine = keepTitleData && keepLineData && requestSeason < 0;
+    if (!preserveLine) {
+      _episodes = const [];
+      _availableSeasons = const [];
+      _selectedSeason = requestSeason;
+    }
 
     final config = _config();
     _loadConfig = config;
     if (!config.enabled || !config.isSiteEnabled(siteKey, siteName)) {
       _clearWorkScoped();
+      _episodes = const [];
+      _availableSeasons = const [];
+      _selectedSeason = -1;
       _phase = TmdbLoadPhase.disabled;
       _matchResult = const TmdbMatchDisabled(TmdbMissReason.siteDisabled);
       notifyListeners();
@@ -516,7 +553,9 @@ class TmdbState extends ChangeNotifier {
       return _generation;
     }
 
-    _phase = TmdbLoadPhase.loading;
+    if (!preserveLine || _phase != TmdbLoadPhase.ready) {
+      _phase = TmdbLoadPhase.loading;
+    }
     notifyListeners();
     return _generation;
   }
@@ -537,6 +576,7 @@ class TmdbState extends ChangeNotifier {
     // 聚合缓存同样是作品维度的：换作品必须清掉，否则新作品会拿到上一部剧的
     // 季集元数据（补卡时会按旧剧的季集数出卡、点开播错集）。
     _episodesBySeason = const {};
+    _pendingSeasons.clear();
     _sourcePayload = null;
     _sourceFilled.clear();
   }
@@ -549,6 +589,13 @@ class TmdbState extends ChangeNotifier {
     String? vodName,
     String? vodRemarks,
     String? vodYear,
+    String? vodTypeName,
+    String? vodArea,
+    String? vodActor,
+    String? vodDirector,
+    String? vodContent,
+    List<VodPlayLine> playLines = const [],
+    bool preDetail = false,
     TmdbMediaType? expectedMediaType,
     String siteName = '',
   }) async {
@@ -566,6 +613,13 @@ class TmdbState extends ChangeNotifier {
           vodName: vodName,
           vodRemarks: vodRemarks,
           vodYear: vodYear,
+          vodTypeName: vodTypeName,
+          vodArea: vodArea,
+          vodActor: vodActor,
+          vodDirector: vodDirector,
+          vodContent: vodContent,
+          playLines: playLines,
+          preDetail: preDetail,
           expectedMediaType: expectedMediaType,
         ),
       );
@@ -575,6 +629,12 @@ class TmdbState extends ChangeNotifier {
         case TmdbMatchDisabled():
           _phase = TmdbLoadPhase.disabled;
         case TmdbMatchConflict():
+          if (_sourcePayload == null) {
+            _clearWorkScoped();
+            _availableSeasons = const [];
+            _selectedSeason = -1;
+            _episodes = const [];
+          }
           _phase = TmdbLoadPhase.ready;
         case TmdbMatchMiss(:final reason, :final detail):
           // 网络/鉴权失败属可重试错误态；无候选/歧义只是未匹配（`01` §8）。
@@ -600,6 +660,12 @@ class TmdbState extends ChangeNotifier {
               _phase = TmdbLoadPhase.disabled;
             case TmdbMissReason.noCandidates:
             case TmdbMissReason.ambiguous:
+              if (_sourcePayload == null) {
+                _clearWorkScoped();
+                _availableSeasons = const [];
+                _selectedSeason = -1;
+                _episodes = const [];
+              }
               _phase = TmdbLoadPhase.ready;
           }
         case TmdbMatchHit(:final record):
@@ -671,6 +737,7 @@ class TmdbState extends ChangeNotifier {
     int configId = 0,
     List<VodPlayLine>? lines,
     bool navSource = false,
+    bool preDetail = false,
     TmdbIdentity? knownIdentity,
     String? selectedLineFlag,
     TmdbSeasonSourceScope? seasonSourceScope,
@@ -686,7 +753,6 @@ class TmdbState extends ChangeNotifier {
         );
     final withoutPlayback =
         navSource || playLines.every((line) => line.episodes.isEmpty);
-    final seededIdentity = withoutPlayback ? knownIdentity : null;
 
     // 保持「换线路时选定的线路」（`04` §3.1 ④）。
     //
@@ -743,6 +809,17 @@ class TmdbState extends ChangeNotifier {
       vodId: vod.vodId,
       sourceTitle: vod.vodName,
     );
+    // 已核验的历史身份也能用于可播放线路；普通站源声明仍沿用原有校验。
+    final verified = vod.verifiedHistoryIdentity;
+    final recommendation = vod.recommendation;
+    final sameRecommendation = recommendation != null &&
+        identical(recommendation, _vod?.recommendation);
+    final seededIdentity = manualRecord != null
+        ? null
+        : verified ??
+            recommendation?.identity ??
+            (sameRecommendation ? previousIdentity : null) ??
+            (withoutPlayback ? knownIdentity : null);
     if (manualRecord == null &&
         _matchResult is TmdbMatchHit &&
         (_matchResult as TmdbMatchHit).record.isManual) {
@@ -753,9 +830,22 @@ class TmdbState extends ChangeNotifier {
         _siteKey == siteKey &&
         _configId == configId &&
         _sameConfig(_loadConfig, _config()) &&
-        _isSameTitle(vodId: vod.vodId, sourceTitle: vod.vodName) &&
+        (sameRecommendation ||
+            (recommendation == null &&
+                _isSameTitle(vodId: vod.vodId, sourceTitle: vod.vodName))) &&
         (seededIdentity == null ||
             (seededIdentity == identity && _siteKey == siteKey));
+    final keepLineData =
+        sameTitle &&
+        manualRecord == null &&
+        _sourcePayload?.identity == vod.tmdb?.identity &&
+        _detail != null &&
+        _phase == TmdbLoadPhase.ready &&
+        line != null &&
+        _activeLine != null &&
+        _activeLine!.flagKey == line.flagKey &&
+        _selectedSeason >= 0 &&
+        _episodes.isNotEmpty;
     final generation = beginLoad(
       siteKey: siteKey,
       vodId: vod.vodId,
@@ -765,104 +855,153 @@ class TmdbState extends ChangeNotifier {
       configId: configId,
       siteName: siteName,
       keepTitleData: sameTitle,
+      keepLineData: keepLineData,
       manualRecord: manualRecord,
+      scheduleVideos: true,
       // 站点性质是「本次加载」的一部分：换到普通站点必须立刻变回非导航源，
       // 不能沿用上一次的导航源判定（那会让普通站点走进补卡路径）。
       navSource: navSource,
     );
     if (!_valid(generation)) return;
-    // 未配置 / 站点禁用：beginLoad 已进入 disabled，不得发起任何请求
-    if (_phase == TmdbLoadPhase.disabled) return;
+    try {
+      // 未配置 / 站点禁用：beginLoad 已进入 disabled，不得发起任何请求
+      if (_phase == TmdbLoadPhase.disabled) return;
 
-    final config = _config();
-    if (_sourcePayload != null) {
-      final missing = _sourceMissing(_sourceInitial);
+      final config = _config();
+      if (_sourcePayload != null) {
+        final missing = _sourceMissing({
+          for (final scope in _sourceInitial)
+            if (scope != 'videos' ||
+                (_videosEnabled() && !videoRequestsDeferred))
+              scope,
+        });
+        await loadDetail(
+          generation: generation,
+          tmdbSeasons: const [],
+          seasonCounts: const {},
+          allowHeuristicGuessing: config.heuristicSeasonGuessing,
+          reuseDetail: missing.isEmpty || !config.isReady,
+          sourceMissing: missing,
+        );
+        if (!_valid(generation)) return;
+        await loadEpisodes(generation: generation);
+        if (!_valid(generation)) return;
+        await loadVideos(generation: generation);
+        return;
+      }
+      if (seededIdentity == null) {
+        final rawType = '${vod.extra['type_name'] ?? ''}'.trim();
+        await loadMatch(
+          generation: generation,
+          sourceTitle: vod.vodName,
+          siteName: siteName,
+          // 对齐上游：自动匹配拿到的是整个 Vod，年份取 vod.year → vod.name → 关键词，
+          // 分类/备注/演员/线路集数共同参与同名真人剧与动漫消歧。
+          vodName: vod.vodName,
+          vodRemarks: vod.vodRemarks,
+          vodYear: vod.vodYear,
+          vodTypeName: rawType.isEmpty ? null : rawType,
+          vodArea: vod.vodArea,
+          vodActor: vod.vodActor,
+          vodDirector: vod.vodDirector,
+          vodContent: vod.vodContent,
+          playLines: playLines,
+          preDetail: preDetail,
+        );
+      } else {
+        // 已知作品身份只用于本次加载，不写站源匹配缓存（合成条目没有 vodId）。
+        _matchResult = TmdbMatchHit(
+          TmdbMatchRecord(identity: seededIdentity, title: vod.vodName),
+        );
+      }
+      if (!_valid(generation) || !hasMatch) return;
+
+      // 身份变化 = 换了作品：站源条目没变（vodId/源标题都相同），匹配结论换成了
+      // 另一部，作品维度缓存却全属于上一部。不清就会立刻渲染旧作品（用户反馈
+      // 2026-11-12：详情页点「重新匹配」手动选一部后，海报/背景/简介/演职人员/
+      // 剧照/推荐/季集数仍是原来那部，只有匹配记录变了）。
+      var workScopedReuse = sameTitle;
+      final currentIdentity = identity;
+      if (previousIdentity != null &&
+          currentIdentity != null &&
+          previousIdentity != currentIdentity) {
+        _clearWorkScoped();
+        _availableSeasons = const [];
+        _selectedSeason = -1;
+        _episodes = const [];
+        workScopedReuse = false;
+      }
+
+      // 详情已缓存且是同一作品 → 跳过详情请求，只重跑季度解析（零网络）。
+      final hasDetail = _detail != null && workScopedReuse;
       await loadDetail(
         generation: generation,
+        // 季集数以详情响应为权威（`loadDetail` 会从 `seasons[]` 回填）
         tmdbSeasons: const [],
         seasonCounts: const {},
         allowHeuristicGuessing: config.heuristicSeasonGuessing,
-        reuseDetail: missing.isEmpty || !config.isReady,
-        sourceMissing: missing,
+        reuseDetail: hasDetail,
+        expectedIdentity: seededIdentity,
       );
       if (!_valid(generation)) return;
-      await loadEpisodes(generation: generation);
-      if (!_valid(generation)) return;
-      await loadVideos(generation: generation);
-      return;
-    }
-    if (seededIdentity == null) {
-      await loadMatch(
-        generation: generation,
-        sourceTitle: vod.vodName,
-        siteName: siteName,
-        // 对齐上游：自动匹配拿到的是整个 Vod，年份取 vod.year → vod.name → 关键词，
-        // 备注参与季度与分季变体判定。少传这几项，站源里的年份就只能靠标题串猜。
-        vodName: vod.vodName,
-        vodRemarks: vod.vodRemarks,
-        vodYear: vod.vodYear,
-      );
-    } else {
-      // 已知作品身份只用于本次加载，不写站源匹配缓存（合成条目没有 vodId）。
-      _matchResult = TmdbMatchHit(
-        TmdbMatchRecord(identity: seededIdentity, title: vod.vodName),
-      );
-    }
-    if (!_valid(generation) || !hasMatch) return;
-
-    // 身份变化 = 换了作品：站源条目没变（vodId/源标题都相同），匹配结论换成了
-    // 另一部，作品维度缓存却全属于上一部。不清就会立刻渲染旧作品（用户反馈
-    // 2026-11-12：详情页点「重新匹配」手动选一部后，海报/背景/简介/演职人员/
-    // 剧照/推荐/季集数仍是原来那部，只有匹配记录变了）。
-    var workScopedReuse = sameTitle;
-    final currentIdentity = identity;
-    if (previousIdentity != null &&
-        currentIdentity != null &&
-        previousIdentity != currentIdentity) {
-      _clearWorkScoped();
-      workScopedReuse = false;
-    }
-
-    // 详情已缓存且是同一作品 → 跳过详情请求，只重跑季度解析（零网络）。
-    final hasDetail = _detail != null && workScopedReuse;
-    await loadDetail(
-      generation: generation,
-      // 季集数以详情响应为权威（`loadDetail` 会从 `seasons[]` 回填）
-      tmdbSeasons: const [],
-      seasonCounts: const {},
-      allowHeuristicGuessing: config.heuristicSeasonGuessing,
-      reuseDetail: hasDetail,
-      expectedIdentity: seededIdentity,
-    );
-    if (!_valid(generation)) return;
-    if (seededIdentity != null &&
-        (_detail == null || _phase == TmdbLoadPhase.failed)) {
-      _matchResult = null;
-      _detail = null;
-      _episodesBySeason = const {};
-      _seasonEpisodeCounts = const {};
-      notifyListeners();
-      return;
-    }
-
-    await loadEpisodes(generation: generation);
-    if (!_valid(generation)) return;
-    if (seededIdentity?.isTv == true) {
-      await ensureAllSeasonEpisodes(
-        generation: generation,
-        allowAnySource: true,
-      );
-      if (!_valid(generation)) return;
-      if (_episodesBySeason.isEmpty) {
+      if (seededIdentity != null &&
+          (_detail == null || _phase == TmdbLoadPhase.failed)) {
         _matchResult = null;
+        _detail = null;
+        _episodesBySeason = const {};
+        _seasonEpisodeCounts = const {};
         notifyListeners();
         return;
       }
-    }
 
-    // 相关视频也只在作品维度加载一次（换线路不重发）。
-    if (!hasDetail || _videos.isEmpty) {
-      await loadVideos(generation: generation);
+      await loadEpisodes(generation: generation);
+      if (!_valid(generation)) return;
+      if (withoutPlayback && _activeLine == null && seededIdentity?.isTv == true) {
+        // loadEpisodes 已拉完首季时直接复用进 _episodesBySeason，避免重复请求，
+        // 并立即放行主链进入 detail_ready；多季长剧其余季放到后台补齐，不阻塞首屏。
+        if (_selectedSeason >= 0 &&
+            _episodes.isNotEmpty &&
+            !_episodesBySeason.containsKey(_selectedSeason)) {
+          _episodesBySeason = {
+            ..._episodesBySeason,
+            _selectedSeason: _episodes,
+          };
+        }
+        if (_episodesBySeason.isEmpty) {
+          await ensureAllSeasonEpisodes(
+            generation: generation,
+            allowAnySource: true,
+            stopAfterFirstSuccess: true,
+          );
+        }
+        if (!_valid(generation)) return;
+        if (_episodesBySeason.isEmpty && verified == null) {
+          _matchResult = null;
+          notifyListeners();
+          return;
+        }
+        final remaining = _seasonEpisodeCounts.keys.any(
+          (season) => !_episodesBySeason.containsKey(season),
+        );
+        if (remaining) {
+          unawaited(
+            ensureAllSeasonEpisodes(
+              generation: generation,
+              allowAnySource: true,
+            ),
+          );
+        }
+      }
+
+      // 相关视频也只在作品维度加载一次（换线路不重发）。
+      if (!hasDetail || _videos.isEmpty || videoRequestsDeferred) {
+        await loadVideos(generation: generation);
+      }
+    } finally {
+      if (_valid(generation) && _videoPipelineGeneration == generation) {
+        _videoPipelineGeneration = -1;
+        notifyListeners();
+      }
     }
   }
 
@@ -1058,6 +1197,121 @@ class TmdbState extends ChangeNotifier {
     );
   }
 
+  /// 目录只追加完整线路。第一条接入原来的刮削代际，后续快照只扩充可切换列表。
+  /// 先到线路时由在途的 loadDetail 解析季度；先到详情时只重用内存详情。
+  Future<void> acceptFolderLines(
+    List<VodPlayLine> lines, {
+    bool? navSource,
+    String? siteKey,
+    String? vodId,
+    String? sourceTitle,
+  }) async {
+    final generation = _generation;
+    final effectiveNavSource = navSource ?? _navSource;
+    if (!_valid(generation) || effectiveNavSource || lines.isEmpty) return;
+    _navSource = false;
+    if (siteKey != null && siteKey.isNotEmpty) _siteKey = siteKey;
+    if (vodId != null && vodId.isNotEmpty) _vodId = vodId;
+    if (sourceTitle != null && sourceTitle.isNotEmpty) {
+      _sourceTitle = sourceTitle;
+    }
+    _playLines = lines;
+    if (_activeLine != null) return;
+    _selectedLineFlag = lines.first.flag;
+    _activeLine = sourceLineOf(
+      lines.first,
+      0,
+      seasonSourceScope: _seasonSourceScope,
+    );
+    if (_detail == null || _phase != TmdbLoadPhase.ready || _busy) return;
+    // 详情已在内存时，季度解析和缓存剧集命中同步完成，避免首条线路刚落地、
+    // microtask 尚未执行 loadEpisodes 时把预览卡片先覆盖成无刮削状态。
+    final detail = _detail!;
+    final currentItem = item;
+    if (currentItem == null) return;
+    _applyActiveLineSeason(
+      generation: generation,
+      currentItem: currentItem,
+      detail: detail,
+      tmdbSeasons: const [],
+      seasonCounts: const {},
+      allowHeuristicGuessing: _config().heuristicSeasonGuessing,
+    );
+    if (!_valid(generation)) return;
+    final hasCached = _selectedSeason >= 0 &&
+        _sourcePayload == null &&
+        _episodesBySeason.containsKey(_selectedSeason);
+    notifyListeners();
+    if (hasCached) return;
+    await loadEpisodes(generation: generation);
+  }
+
+  void _applyActiveLineSeason({
+    required int generation,
+    required TmdbItem currentItem,
+    required Map<String, Object?> detail,
+    required List<int> tmdbSeasons,
+    required Map<int, int> seasonCounts,
+    int requestSeason = -1,
+    bool allowHeuristicGuessing = true,
+  }) {
+    _seasonEpisodeCounts = _seasonCountsFromDetail(detail, seasonCounts);
+    // 季集数以详情响应为权威：调用方未给时从 `seasons[]` 回填（`02` §3）。
+    final effectiveSeasons = tmdbSeasons.isNotEmpty
+        ? tmdbSeasons
+        : (_seasonEpisodeCounts.keys.toList()..sort());
+
+    // 季度解析（含落盘）
+    final line = _activeLine;
+    if (line == null) return;
+    final previousSeason = _selectedSeason;
+    // 换线路时携带的季度意图优先于调用方默认值（见 selectLine 注释）。
+    final preferred = takePreferredSeason();
+    final seasonScope = line.seasonSourceScope ?? _seasonSourceScope;
+    final outcome = _seasonService.resolve(
+      TmdbSeasonResolveRequest(
+        siteKey: seasonScope?.siteKey ?? _siteKey,
+        vodId: seasonScope?.vodId ?? _vodId,
+        sourceTitle: seasonScope?.sourceTitle ?? _sourceTitle,
+        line: line,
+        tmdbId: currentItem.tmdbId,
+        tmdbSeasons: effectiveSeasons,
+        seasonCounts: _seasonEpisodeCounts,
+        requestSeason: preferred >= 0 ? preferred : requestSeason,
+        allowHeuristicGuessing: allowHeuristicGuessing,
+      ),
+      configId: _configId,
+    );
+    if (!_valid(generation)) return;
+    _resolution = outcome.resolution;
+    _availableSeasons = outcome.availableSeasons;
+    // 采纳**解析器确证的季度**（`02` §3.2）。
+    final scope = outcome.resolution.scope;
+    if (scope is KnownSeason) {
+      _selectedSeason = scope.seasonNumber;
+    } else if (_availableSeasons.isNotEmpty) {
+      if (_selectedSeason < 0 || !_availableSeasons.contains(_selectedSeason)) {
+        _selectedSeason = _defaultSeasonOf(_availableSeasons);
+      }
+    } else if (requestSeason < 0) {
+      _selectedSeason = -1;
+    }
+    // 换线路后的自愈：解析出的季度若在该线路上**一集都没有**，
+    // 换成该线路上真有集的那一季（否则剧集区空白，见 reconcileSeasonWithLine）。
+    reconcileSeasonWithLine();
+    // 把最终选定的季度记入线路记忆（含首次自动选定的默认季），
+    // 使「切走 → 切回」能回到同一季。
+    _rememberLineSeason(_selectedLineFlag, _selectedSeason);
+    if (_selectedSeason != previousSeason) {
+      _episodes = _sourcePayload == null && _selectedSeason >= 0
+          ? (_episodesBySeason[_selectedSeason] ?? const [])
+          : const [];
+    } else if (_selectedSeason >= 0 && _sourcePayload == null) {
+      final cached = _episodesBySeason[_selectedSeason];
+      if (cached != null) _episodes = cached;
+    }
+  }
+
   /// 加载详情 + 季度 + 剧集。
   Future<void> loadDetail({
     required int generation,
@@ -1150,60 +1404,16 @@ class TmdbState extends ChangeNotifier {
           ..._service.similarFromDetail(detail),
         ];
       }
-      _seasonEpisodeCounts = _seasonCountsFromDetail(detail, seasonCounts);
-      // 季集数以详情响应为权威：调用方未给时从 `seasons[]` 回填（`02` §3）。
-      final effectiveSeasons = tmdbSeasons.isNotEmpty
-          ? tmdbSeasons
-          : (_seasonEpisodeCounts.keys.toList()..sort());
-
-      // 季度解析（含落盘）
-      final line = _activeLine;
-      if (line != null) {
-        // 换线路时携带的季度意图优先于调用方默认值（见 selectLine 注释）。
-        final preferred = takePreferredSeason();
-        final seasonScope = line.seasonSourceScope ?? _seasonSourceScope;
-        final outcome = _seasonService.resolve(
-          TmdbSeasonResolveRequest(
-            siteKey: seasonScope?.siteKey ?? _siteKey,
-            vodId: seasonScope?.vodId ?? _vodId,
-            sourceTitle: seasonScope?.sourceTitle ?? _sourceTitle,
-            line: line,
-            tmdbId: currentItem.tmdbId,
-            tmdbSeasons: effectiveSeasons,
-            seasonCounts: _seasonEpisodeCounts,
-            requestSeason: preferred >= 0 ? preferred : requestSeason,
-            allowHeuristicGuessing: allowHeuristicGuessing,
-          ),
-          configId: _configId,
-        );
-        if (!_valid(generation)) return;
-        _resolution = outcome.resolution;
-        _availableSeasons = outcome.availableSeasons;
-        // 采纳**解析器确证的季度**（`02` §3.2）。
-        //
-        // 为什么必须优先采纳：请求季度（来自换线路的意图/记忆，或调用方）被
-        // 解析器接受后会体现为 `KnownSeason(n)`。早期实现无条件用
-        // `_defaultSeasonOf(availableSeasons)` 覆盖它，于是「记住的第 2 季」
-        // 被改回第 1 季（用户反馈的「切回线路后又会重新转换一次」）。
-        final scope = outcome.resolution.scope;
-        if (scope is KnownSeason) {
-          _selectedSeason = scope.seasonNumber;
-        } else if (_selectedSeason < 0 && _availableSeasons.isNotEmpty) {
-          // 无法确证单季（或调用方未指定）→ 默认选中第一项，使多季作品
-          // 无需手动切换即有内容（`04` §4.1）。
-          //
-          // 但**特别篇（0）不作为默认**：特别篇是附加内容，默认打开「特别篇」
-          // 会让用户以为正片只有几集。`availableSeasons` 由 `02` §4.3 的可播放
-          // 季度解析器确证，因此从其中挑第一个正片季度不是猜测。
-          _selectedSeason = _defaultSeasonOf(_availableSeasons);
-        }
-        // 换线路后的自愈：解析出的季度若在该线路上**一集都没有**，
-        // 换成该线路上真有集的那一季（否则剧集区空白，见 reconcileSeasonWithLine）。
-        reconcileSeasonWithLine();
-        // 把最终选定的季度记入线路记忆（含首次自动选定的默认季），
-        // 使「切走 → 切回」能回到同一季。
-        _rememberLineSeason(_selectedLineFlag, _selectedSeason);
-      }
+      _applyActiveLineSeason(
+        generation: generation,
+        currentItem: currentItem,
+        detail: detail,
+        tmdbSeasons: tmdbSeasons,
+        seasonCounts: seasonCounts,
+        requestSeason: requestSeason,
+        allowHeuristicGuessing: allowHeuristicGuessing,
+      );
+      if (!_valid(generation)) return;
       _phase = TmdbLoadPhase.ready;
     } on TmdbCancelledException {
       if (!_valid(generation)) return;
@@ -1238,6 +1448,21 @@ class TmdbState extends ChangeNotifier {
     }
   }
 
+  /// 预览、首条线路、完整详情可能先后需要同一季。共用在途请求，但各自
+  /// 仍按自己的代际决定是否接收结果，切换作品时解除共享。
+  Future<List<TmdbEpisode>> _seasonEpisodes(TmdbItem item, int season) {
+    return _pendingSeasons.putIfAbsent(season, () {
+      final request = _service.seasonEpisodes(item, season);
+      late final Future<List<TmdbEpisode>> pending;
+      pending = request.whenComplete(() {
+        if (identical(_pendingSeasons[season], pending)) {
+          _pendingSeasons.remove(season);
+        }
+      });
+      return pending;
+    });
+  }
+
   /// 加载当前季度的剧集元数据（递增元数据代际）。
   Future<void> loadEpisodes({required int generation}) async {
     if (!_valid(generation)) return;
@@ -1263,25 +1488,32 @@ class TmdbState extends ChangeNotifier {
     }
     _metadataGeneration++;
     final metadataGeneration = _metadataGeneration;
+    final season = _selectedSeason;
+    final cached = _episodesBySeason[season];
+    if (cached != null && _sourcePayload == null) {
+      _episodes = cached;
+      notifyListeners();
+      return;
+    }
     try {
-      final episodes = await _service.seasonEpisodes(
-        currentItem,
-        _selectedSeason,
-      );
+      final episodes = await _seasonEpisodes(currentItem, season);
       if (!_valid(generation) || metadataGeneration != _metadataGeneration) {
         return;
       }
       _episodes = episodes;
-      if (_sourcePayload != null) {
-        _episodesBySeason = {..._episodesBySeason, _selectedSeason: episodes};
-        _sourceFilled.add('season:$_selectedSeason');
+      // 目录展开后 vod_tag 已是 file，切线和最终映射仍属于同一个桥接目录。
+      if (_sourcePayload != null || isBridgeFolderVodId(_vodId)) {
+        _episodesBySeason = {..._episodesBySeason, season: episodes};
       }
+      if (_sourcePayload != null) _sourceFilled.add('season:$season');
       notifyListeners();
     } on TmdbCancelledException {
       return;
     } catch (_) {
       // 剧集元数据失败不影响选集（保留来源集名，`04` §3.4）
-      if (!_valid(generation)) return;
+      if (!_valid(generation) || metadataGeneration != _metadataGeneration) {
+        return;
+      }
       _episodes = _sourcePayload == null
           ? const []
           : _sourceEpisodes(_selectedSeason);
@@ -1312,6 +1544,7 @@ class TmdbState extends ChangeNotifier {
   Future<void> ensureAllSeasonEpisodes({
     required int generation,
     bool allowAnySource = false,
+    bool stopAfterFirstSuccess = false,
   }) async {
     if (!_valid(generation)) return;
     if (!_navSource && !allowAnySource) return;
@@ -1320,102 +1553,148 @@ class TmdbState extends ChangeNotifier {
     final counts = _seasonEpisodeCounts;
     if (counts.isEmpty) return;
 
-    final seasons = counts.keys.toList()..sort();
+    final seasons = tmdbSeasonDisplayOrder(counts.keys);
     // 已聚合且覆盖全部季 → 直接返回：换线路/重进详情不该白打这些请求。
     if (seasons.every(_episodesBySeason.containsKey)) return;
+    if (!stopAfterFirstSuccess && _allSeasonsInFlightGeneration == generation) {
+      return;
+    }
+    if (!stopAfterFirstSuccess) _allSeasonsInFlightGeneration = generation;
 
     var changed = false;
-    for (final seasonNumber in seasons) {
-      if (!_valid(generation)) return;
-      if (_episodesBySeason.containsKey(seasonNumber)) continue;
-      if (_sourcePayload != null) {
-        if (_sourceMissing({'season:$seasonNumber'}).isEmpty) {
-          _episodesBySeason = {
-            ..._episodesBySeason,
-            seasonNumber: _sourceEpisodes(seasonNumber),
-          };
+    try {
+      for (final seasonNumber in seasons) {
+        if (!_valid(generation)) return;
+        if (_episodesBySeason.containsKey(seasonNumber)) continue;
+        if (_sourcePayload != null) {
+          if (_sourceMissing({'season:$seasonNumber'}).isEmpty) {
+            _episodesBySeason = {
+              ..._episodesBySeason,
+              seasonNumber: _sourceEpisodes(seasonNumber),
+            };
+            changed = true;
+            if (stopAfterFirstSuccess) break;
+            continue;
+          }
+          if (!_config().isReady) continue;
+        }
+        try {
+          final episodes = await _seasonEpisodes(currentItem, seasonNumber);
+          if (!_valid(generation)) return;
+          // 整体换新 Map 而不是原地写入：监听者可能正拿着上一份快照渲染，
+          // 原地改会让它读到「半季」状态。
+          _episodesBySeason = {..._episodesBySeason, seasonNumber: episodes};
           changed = true;
+          if (stopAfterFirstSuccess) break;
+        } on TmdbCancelledException {
+          return;
+        } catch (_) {
+          // 单季失败只跳过：补卡策略按 [seasonEpisodeCounts] 仍能为该季补出
+          // 「不可播」的卡片，整块失效才是真正的回退。
           continue;
         }
-        if (!_config().isReady) continue;
       }
-      try {
-        final episodes = await _service.seasonEpisodes(
-          currentItem,
-          seasonNumber,
-        );
-        if (!_valid(generation)) return;
-        // 整体换新 Map 而不是原地写入：监听者可能正拿着上一份快照渲染，
-        // 原地改会让它读到「半季」状态。
-        _episodesBySeason = {..._episodesBySeason, seasonNumber: episodes};
-        changed = true;
-      } on TmdbCancelledException {
-        return;
-      } catch (_) {
-        // 单季失败只跳过：补卡策略按 [seasonEpisodeCounts] 仍能为该季补出
-        // 「不可播」的卡片，整块失效才是真正的回退。
-        continue;
+    } finally {
+      if (!stopAfterFirstSuccess &&
+          _allSeasonsInFlightGeneration == generation) {
+        _allSeasonsInFlightGeneration = null;
       }
     }
     if (changed && !_disposed && generation == _generation) notifyListeners();
   }
 
   /// 加载相关视频（失败不影响其他区块）。
-  Future<void> loadVideos({required int generation}) async {
+  Future<void> loadVideos({
+    required int generation,
+    bool allowFallback = false,
+    bool resetPriority = false,
+  }) async {
     if (!_valid(generation)) return;
-    final currentItem = item;
-    if (currentItem == null) return;
-    final source = _sourcePayload;
-    final detailVideos = source == null
-        ? const <TmdbVideo>[]
-        : TmdbVideo.listFrom(
-            _detail?['videos'],
-            scope: currentItem.isTv ? TmdbVideoScope.tv : TmdbVideoScope.movie,
-          );
-    final seasonVideos =
-        source == null || _selectedSeason < 0 || !currentItem.isTv
-        ? const <TmdbVideo>[]
-        : TmdbVideo.listFrom(
-            _sourceSeason(_selectedSeason)?['videos'],
-            scope: TmdbVideoScope.season,
-            seasonNumber: _selectedSeason,
-          );
-    final includeDetail =
-        source == null || _sourceMissing({'videos'}).isNotEmpty;
-    final includeSeason =
-        currentItem.isTv &&
-        _selectedSeason >= 0 &&
-        (source == null ||
-            _sourceMissing({'season_videos:$_selectedSeason'}).isNotEmpty);
-    if (source != null &&
-        (!_config().isReady || (!includeDetail && !includeSeason))) {
-      _videos = TmdbVideo.mergeAndRank([
-        ...detailVideos,
-        ...seasonVideos,
-      ], preferredLanguage: _config().language.split('-').first);
-      notifyListeners();
+    final request = ++_videosRequest;
+    if (resetPriority) _videoFallbackGeneration = -1;
+    if (allowFallback) _videoFallbackGeneration = generation;
+    if ((resetPriority || allowFallback) &&
+        _videoPipelineGeneration == generation &&
+        _phase != TmdbLoadPhase.disabled) {
       return;
     }
+    _videoPipelineGeneration = -1;
+    _videoRequestInFlight = true;
+    notifyListeners();
     try {
-      final videos = await _service.videos(
-        currentItem,
-        seasonNumber: _selectedSeason >= 0 && currentItem.isTv
-            ? _selectedSeason
-            : null,
-        includeDetail: includeDetail,
-        includeSeason: includeSeason,
-      );
-      if (!_valid(generation)) return;
-      _videos = TmdbVideo.mergeAndRank([
+      if (!_videosEnabled()) {
+        _videos = const [];
+        return;
+      }
+      final currentItem = item;
+      if (currentItem == null) return;
+      final source = _sourcePayload;
+      final detailVideos = source == null
+          ? const <TmdbVideo>[]
+          : TmdbVideo.listFrom(
+              _detail?['videos'],
+              scope: currentItem.isTv
+                  ? TmdbVideoScope.tv
+                  : TmdbVideoScope.movie,
+            );
+      final seasonVideos =
+          source == null || _selectedSeason < 0 || !currentItem.isTv
+          ? const <TmdbVideo>[]
+          : TmdbVideo.listFrom(
+              _sourceSeason(_selectedSeason)?['videos'],
+              scope: TmdbVideoScope.season,
+              seasonNumber: _selectedSeason,
+            );
+      final embedded = TmdbVideo.mergeAndRank([
         ...detailVideos,
         ...seasonVideos,
-        ...videos,
       ], preferredLanguage: _config().language.split('-').first);
-      notifyListeners();
-    } catch (_) {
-      if (!_valid(generation)) return;
-      _videos = [...detailVideos, ...seasonVideos];
-      notifyListeners();
+      final includeDetail =
+          source == null || _sourceMissing({'videos'}).isNotEmpty;
+      final includeSeason =
+          currentItem.isTv &&
+          _selectedSeason >= 0 &&
+          (source == null ||
+              _sourceMissing({'season_videos:$_selectedSeason'}).isNotEmpty);
+      if (videoRequestsDeferred ||
+          !_config().isReady ||
+          (source != null && !includeDetail && !includeSeason)) {
+        _videos = embedded;
+        return;
+      }
+      try {
+        final videos = await _service.videos(
+          currentItem,
+          seasonNumber: _selectedSeason >= 0 && currentItem.isTv
+              ? _selectedSeason
+              : null,
+          includeDetail: includeDetail,
+          includeSeason: includeSeason,
+        );
+        if (!_valid(generation) ||
+            request != _videosRequest ||
+            !_videosEnabled() ||
+            videoRequestsDeferred) {
+          return;
+        }
+        _videos = TmdbVideo.mergeAndRank([
+          ...embedded,
+          ...videos,
+        ], preferredLanguage: _config().language.split('-').first);
+      } catch (_) {
+        if (!_valid(generation) ||
+            request != _videosRequest ||
+            !_videosEnabled() ||
+            videoRequestsDeferred) {
+          return;
+        }
+        _videos = embedded;
+      }
+    } finally {
+      if (_valid(generation) && request == _videosRequest) {
+        _videoRequestInFlight = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1566,6 +1845,9 @@ class TmdbState extends ChangeNotifier {
     _generation++;
     _metadataGeneration++;
     _phase = TmdbLoadPhase.idle;
+    _videoFallbackGeneration = -1;
+    _videoPipelineGeneration = -1;
+    _videoRequestInFlight = false;
     _error = null;
     _matchResult = null;
     _detail = null;
@@ -1577,6 +1859,7 @@ class TmdbState extends ChangeNotifier {
     // 聚合缓存与导航源判定都属于「本次作品」：清状态时一并归零，
     // 否则下一次进详情页会带着上一部剧的季集元数据或上一站的站点性质。
     _episodesBySeason = const {};
+    _pendingSeasons.clear();
     _navSource = false;
     _sourcePayload = null;
     _sourceFilled.clear();

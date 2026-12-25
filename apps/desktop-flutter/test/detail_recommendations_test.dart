@@ -123,7 +123,9 @@ class SourceState extends AppState with ExternalMetaOff {
 
   final Site? site;
   SiteService? detailService;
-  late final SiteService _emptyNavigationService = _Task6EmptyService(router: fixtureRouter);
+  late final SiteService _emptyNavigationService = _Task6EmptyService(
+    router: fixtureRouter,
+  );
   @override
   SiteService? get siteService => super.siteService ?? _emptyNavigationService;
   @override
@@ -192,12 +194,13 @@ class SourceState extends AppState with ExternalMetaOff {
 }
 
 class _Task6EmptyService implements SiteService {
-  _Task6EmptyService({required this.router, this.withIdentity = true});
+  _Task6EmptyService({required this.router, this.withIdentity = true, this.playable = false});
   @override
   final SpiderRouter router;
   @override
   AppConfig get appConfig => AppConfig(sites: [_currentSite()]);
   final bool withIdentity;
+  final bool playable;
 
   @override
   Future<SiteCallResult<SiteResult>> detail(
@@ -212,6 +215,8 @@ class _Task6EmptyService implements SiteService {
         Vod(
           vodId: vodId,
           vodName: '已知推荐剧',
+          vodPlayFrom: playable ? '主线' : null,
+          vodPlayUrl: playable ? r'第1集$https://fixture.invalid/1.mp4' : null,
           extra: withIdentity
               ? {'tmdb_id': 1399, 'media_type': 'tv'}
               : const {},
@@ -250,6 +255,7 @@ class CalendarRecommendationState extends SourceState {
     super.dir,
     super.dependencies, {
     super.tmdbFixture,
+    super.site,
   });
   @override
   Future<TmdbItem?> followingTmdbItem(Following following) async =>
@@ -461,10 +467,17 @@ void main() {
     (tester) async {
       await size(tester);
       final dir = Directory.systemTemp.createTempSync('task3-source');
-      final state = SourceState(dir, deps(titleOnly: true));
+      final state = SourceState(
+        dir,
+        deps(titleOnly: true),
+        site: _currentSite(),
+      );
       addTearDown(() => deleteTempDirBestEffortSync(dir));
       addTearDown(state.dispose);
       await tester.runAsync(state.bootstrap);
+      state.searchFixture = (_, keyword) async => SiteResult(
+        list: [Vod(vodId: 'douban-match', vodName: '豆瓣作品')],
+      );
       await tester.pumpWidget(
         MaterialApp(
           home: DetailPage(
@@ -485,7 +498,12 @@ void main() {
         find.byKey(const ValueKey('recommendation-douban-title:豆瓣作品')),
       );
       await tester.pumpAndSettle();
-      expect(find.byType(SearchPage), findsOneWidget);
+      expect(state.searchCalls, [('current', '豆瓣作品', true)]);
+      final pages = tester.widgetList<DetailPage>(
+        find.byType(DetailPage, skipOffstage: false),
+      );
+      expect(pages.last.vod.vodId, 'douban-match');
+      expect(find.byType(SearchPage), findsNothing);
       expect(find.byType(TmdbDetailPage), findsNothing);
     },
   );
@@ -1142,7 +1160,7 @@ void main() {
   );
 
   testWidgets(
-    'resolved recommendation without a site degrades to the title search page',
+    'resolved recommendation without a site still opens metadata detail',
     (tester) async {
       await size(tester);
       final dir = Directory.systemTemp.createTempSync('task4-resolved-nav');
@@ -1153,8 +1171,6 @@ void main() {
         ),
       );
       addTearDown(service.close);
-      // 没有选中站点：既搜不了站源，导航源回退页也没有站点可加载 TMDB，
-      // 因此只能走既有的按标题搜索——这是唯一不会把用户送进空页的降级。
       final state = SourceState(dir, deps(), tmdbFixture: service);
       await tester.runAsync(state.bootstrap);
 
@@ -1177,11 +1193,11 @@ void main() {
       await tester.tap(card);
       await tester.pumpAndSettle();
       expect(find.byType(TmdbDetailPage, skipOffstage: false), findsNothing);
-      expect(find.byType(SearchPage), findsOneWidget);
-      expect(
-        tester.widget<SearchPage>(find.byType(SearchPage)).initialKeyword,
-        '推荐作品',
-      );
+      expect(find.byType(SearchPage), findsNothing);
+      final page = tester.widget<DetailPage>(find.byType(DetailPage));
+      expect(page.vod.vodId, isEmpty);
+      expect(page.vod.vodName, '推荐作品');
+      expect(state.searchCalls, isEmpty);
     },
   );
 
@@ -1279,6 +1295,7 @@ void main() {
         dir,
         dependencies,
         tmdbFixture: service,
+        site: _currentSite(),
       );
       await tester.runAsync(state.bootstrap);
 
@@ -1324,17 +1341,15 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(work);
       await tester.pumpAndSettle();
-      final detail = tester.widget<TmdbDetailPage>(find.byType(TmdbDetailPage));
-      expect(detail.recommendationDependencies, same(dependencies));
-      expect(detail.onSearchTitle, isNotNull);
+      expect(state.searchCalls, [('current', 'PersonWork', true)]);
+      final detail = tester.widget<DetailPage>(find.byType(DetailPage));
+      expect(detail.state.recommendationDependencies, same(dependencies));
+      expect(find.byType(TmdbDetailPage), findsNothing);
       expect(
         dependencies.feedback.blockedTitles,
         contains(recommendationTitleKey('ExistingBlock')),
       );
-      await tester.drag(
-        find.byType(SingleChildScrollView).first,
-        const Offset(0, -2200),
-      );
+      await tester.drag(_mainDetailScroll(), const Offset(0, -2200));
       await tester.pumpAndSettle();
       final card = find.byKey(
         const ValueKey('recommendation-douban-title:豆瓣作品'),
@@ -1343,6 +1358,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(card);
       await tester.pumpAndSettle();
+      expect(state.searchCalls, [
+        ('current', 'PersonWork', true),
+        ('current', '豆瓣作品', true),
+      ]);
       expect(find.byType(SearchPage), findsOneWidget);
       expect(
         tester.widget<SearchPage>(find.byType(SearchPage)).initialKeyword,
@@ -1360,7 +1379,7 @@ void main() {
         state.recommendationDependencies.feedback.blockedTitles,
         contains(recommendationTitleKey('豆瓣作品')),
       );
-      await tester.pageBack();
+      Navigator.of(tester.element(find.byType(DetailPage))).pop();
       await tester.pumpAndSettle();
     },
   );
@@ -1383,6 +1402,12 @@ void main() {
         home: DetailPage(
           state: state,
           vod: Vod(vodId: 'current', vodName: '当前作品'),
+          siteOverride: Site(
+            key: 'detail-source',
+            name: '详情来源站',
+            type: 1,
+            api: 'https://fixture.invalid/other',
+          ),
         ),
       ),
     );
@@ -1394,7 +1419,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(card);
     await tester.pumpAndSettle();
-    // 搜的是本页所在站点，用的是标题，并且走快搜（与换源浮层同一口径）。
+    // 搜的是当前选中站点而非详情来源站点，用的是标题，并且走快搜（与换源浮层同一口径）。
     expect(state.searchCalls, [('current', '推荐作品', true)]);
     expect(find.byType(TmdbDetailPage, skipOffstage: false), findsNothing);
     final pages = tester
@@ -1403,6 +1428,8 @@ void main() {
     expect(pages.length, 2, reason: '必须在当前页之上再推一层站源详情页');
     expect(pages.last.vod.vodId, 'match-1');
     expect(pages.last.state.selectedSite?.key, 'current');
+    expect(pages.last.siteOverride?.key, 'current');
+    expect(pages.last.sourceContext, isNull);
   });
 
   testWidgets('推荐卡片在当前站点没有命中 → 打开导航源形态详情（合成条目无 vodId）', (tester) async {
@@ -1517,13 +1544,11 @@ void main() {
       findsNothing,
       reason: '换源之前没有任何可播放线路',
     );
-    await _revealInViewport(tester, find.byType(TmdbLineSelector));
-    final selector = tester.widget<TmdbLineSelector>(
+    expect(
       find.byType(TmdbLineSelector),
+      findsNothing,
+      reason: '没有真实可播放线路时不应显示自动匹配线路条',
     );
-    expect(selector.lines.map((line) => line.flag), ['自动匹配']);
-    expect(selector.selectedFlag, '自动匹配');
-    expect(selector.lines.single.episodes, isEmpty);
     expect(state.navigationPlayStarts, isEmpty, reason: '进入详情不能自动请求播放');
     expect(find.byType(PlayerPage), findsNothing);
     expect(find.byType(SearchPage), findsNothing);
@@ -1537,6 +1562,18 @@ void main() {
       findsNothing,
       reason: '没有站源身份就不该能写进追番',
     );
+    final manualSwap = find.byKey(const ValueKey('navigation-manual-finder'));
+    expect(manualSwap, findsOneWidget);
+    await _revealInViewport(tester, manualSwap);
+    await tester.tap(manualSwap);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('source-swap-sheet')), findsOneWidget);
+    expect(state.navigationPlayStarts, isEmpty);
+    expect(find.byType(PlayerPage), findsNothing);
+    Navigator.of(
+      tester.element(find.byKey(const ValueKey('source-swap-sheet'))),
+    ).pop();
+    await tester.pumpAndSettle();
     // 默认卡片点播携带明确季集，不继承合成条目的历史进度。
     // 卡片 key = 前缀 + '-' + 下标；前缀本身以 '-' 结尾（base 是 nav- + 空 vodId）。
     final first = find.byKey(const ValueKey('tmdb-episode-card-nav--0'));
@@ -1547,11 +1584,16 @@ void main() {
             find.ancestor(of: first, matching: find.byType(Tooltip)).first,
           )
           .message,
-      startsWith('播放（自动换源）'),
+      startsWith('播放（自动选源）'),
     );
     await tester.tap(first);
     await tester.pumpAndSettle();
-    expect(state.navigationPlayStarts.single, contains('season=1 episode=1'));
+    expect(
+      state.navigationPlayStarts,
+      isEmpty,
+      reason: '没有来源时复用已结束的查找，不重建点播搜索',
+    );
+    expect(find.textContaining('未找到该集的匹配来源'), findsOneWidget);
     expect(
       tester.widget<DetailPage>(find.byType(DetailPage)).vod.vodId,
       isEmpty,
@@ -1570,6 +1612,15 @@ void main() {
         ),
       ),
     );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DetailPage(
+          state: state,
+          vod: Vod(vodId: '', vodName: '导航剧'),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
     await _revealInViewport(tester, first);
     expect(find.byType(TmdbLineSelector), findsNothing);
@@ -1579,7 +1630,7 @@ void main() {
       find.byKey(const ValueKey('nav-source-swap-confirm')),
       findsOneWidget,
     );
-    expect(state.navigationPlayStarts, hasLength(1), reason: '手动模式不能自动匹配播放');
+    expect(state.navigationPlayStarts, isEmpty, reason: '手动模式不能自动匹配播放');
     await tester.tap(find.byKey(const ValueKey('nav-source-swap-confirm')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('source-swap-sheet')), findsOneWidget);
@@ -1622,7 +1673,7 @@ void main() {
     );
   });
 
-  testWidgets('演员作品进入站源导航详情并显示已识别季度', (tester) async {
+  testWidgets('演员作品先搜索当前站点再回退导航详情并显示已识别季度', (tester) async {
     await size(tester);
     final dir = Directory.systemTemp.createTempSync('task4-pure-page');
     // 带演员的夹具：纯 TMDB 页要从「演职人员 → 人物页 → 作品」进去。
@@ -1643,7 +1694,9 @@ void main() {
     await tester.runAsync(state.bootstrap);
     await tester.runAsync(
       () => state.setNavigationPlaybackSettings(
-        state.navigationPlaybackSettings.copyWith(mode: NavigationPlaybackMode.legacy),
+        state.navigationPlaybackSettings.copyWith(
+          mode: NavigationPlaybackMode.legacy,
+        ),
       ),
     );
     await tmdb.loadForVod(
@@ -1692,7 +1745,9 @@ void main() {
     );
     await tmdb.ensureAllSeasonEpisodes(generation: tmdb.generation);
     await _pumpRounds(tester, rounds: 30);
-    expect(state.searchCalls, isEmpty, reason: '人物作品按其已知 TMDB 身份直接打开导航详情');
+    expect(state.searchCalls, [
+      ('current', '导航剧', true),
+    ], reason: '人物作品已知 TMDB 身份仍须先查询当前爬虫站点的可播条目');
     final status = find.byKey(const ValueKey('tmdb-status-matched'));
     await _revealInViewport(tester, status);
     expect(
@@ -1702,10 +1757,7 @@ void main() {
     );
     await _revealInViewport(tester, _navCards());
     expect(_navCards(), findsNWidgets(2));
-    expect(
-      find.byKey(const ValueKey('tmdb-line-selector')),
-      findsNothing,
-    );
+    expect(find.byKey(const ValueKey('tmdb-line-selector')), findsNothing);
   });
   const knownSeries = TmdbItem(
     tmdbId: 1399,
@@ -1731,6 +1783,7 @@ void main() {
     bool mismatchType = false,
     bool mismatchShape = false,
     bool realNoEpisode = false,
+    bool match = false,
   }) async {
     await size(tester);
     final requests = <String>[];
@@ -1866,15 +1919,36 @@ void main() {
     );
     final card = find.byKey(key);
     await tester.ensureVisible(card);
+    if (match) {
+      state.searchFixture = (_, title) async => SiteResult(
+        list: [Vod(vodId: 'match', vodName: title)],
+      );
+      state.detailService = _Task6EmptyService(
+        router: state.fixtureRouter, withIdentity: false, playable: true,
+      );
+    }
     await _pumpRounds(tester);
     await tester.tap(card);
     await _pumpRounds(tester, rounds: 120);
     expect(
       tester.widget<DetailPage>(find.byType(DetailPage)).vod.vodId,
-      isEmpty,
+      match ? 'match' : '',
     );
     return (state: state, requests: requests, capture: capture, store: store);
   }
+
+  testWidgets('命中真实线路复用首帧推荐身份，不重复检索或重发 TMDB 详情', (tester) async {
+    final fixture = await openKnownFallback(tester, match: true);
+    final state = fixture.state;
+    expect(state.detailRequestVodId, 'match');
+    expect(state.detailResult!.list.single.vodPlayUrl, isNotEmpty);
+    expect(find.byKey(const ValueKey('detail-hero-play')), findsOneWidget);
+    expect(state.tmdb.identity?.key, 'tv:1399');
+    expect(state.tmdb.vodId, 'match');
+    expect(fixture.requests.where((p) => p.endsWith('/search/multi')), isEmpty);
+    expect(fixture.requests.where((p) => p.endsWith('/tv/1399')), hasLength(1));
+  });
+
 
   testWidgets(
     'task6 known series fallback shows every season without title matching',
@@ -1909,13 +1983,11 @@ void main() {
         isEmpty,
         reason: 'Synthetic identity must not create match cache records',
       );
-      await _revealInViewport(tester, find.byType(TmdbLineSelector));
-      final selector = tester.widget<TmdbLineSelector>(
+      expect(
         find.byType(TmdbLineSelector),
+        findsNothing,
+        reason: '没有真实可播放线路时不显示自动匹配线路条',
       );
-      expect(selector.lines.map((line) => line.flag), ['自动匹配']);
-      expect(selector.selectedFlag, '自动匹配');
-      expect(selector.lines.single.episodes, isEmpty);
       expect(fixture.state.navigationPlayStarts, isEmpty);
       expect(find.byType(PlayerPage), findsNothing);
       expect(find.byType(SearchPage), findsNothing);
@@ -1954,9 +2026,19 @@ void main() {
       await _revealInViewport(tester, secondSeason);
       await tester.tap(secondSeason);
       await _pumpRounds(tester);
-      final playStart = fixture.state.navigationPlayStarts.single;
-      expect(playStart, contains('hasIdentity=true'));
-      expect(playStart, contains('season=2 episode=1'));
+      expect(
+        fixture.state.navigationPlayStarts,
+        isEmpty,
+        reason: '已结束的空查找不再为目标集重搜',
+      );
+      expect(find.textContaining('未找到该集的匹配来源'), findsOneWidget);
+      final discoveryStarts = fixture.state.log.entries.where(
+        (entry) =>
+            entry.scope == 'navigation' &&
+            entry.message.startsWith('event=matching_start '),
+      );
+      expect(discoveryStarts, hasLength(1));
+      expect(discoveryStarts.single.message, contains('hasIdentity=true'));
       expect(
         tester.widget<DetailPage>(find.byType(DetailPage)).vod.vodId,
         isEmpty,

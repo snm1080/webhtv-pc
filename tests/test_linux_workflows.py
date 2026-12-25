@@ -125,8 +125,43 @@ class LinuxWorkflowTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", integration)
             self.assertIn("--python-runtime-dir runtime/python", step(document, "Package AppImage and deb")["run"])
             smoke = python_body(step(document, "Smoke test both Linux packages")["run"])
-            for required in ("validate_bundle", "bin/python3", "-I", "3.14.10", "requests", "Crypto", "lxml", "bs4"):
+            for required in ("validate_bundle", "bin/python3", "-I", "3.14.10", "requests", "Crypto", "lxml", "bs4",
+                             "cryptography", "numpy", "pywasm", "chicory-runtime-android.jar",
+                             "LICENSE-Chicory.txt", "LICENSE-FongMi.txt"):
                 self.assertIn(required, smoke)
+
+    def test_release_runs_full_linux_suite_across_shards(self):
+        release = workflow(RELEASE)
+        job = release['jobs'][LINUX_JOB]
+        strategy = job.get('strategy', {})
+        self.assertEqual({'shardIndex': ['0', '1']}, strategy.get('matrix'))
+        self.assertEqual('false', strategy['fail-fast'])
+        self.assertNotIn('continue-on-error', job)
+        unit = step(release, 'Unit tests')
+        self.assertEqual('45', unit['timeout-minutes'])
+        self.assertNotIn('if', unit)
+        self.assertNotIn('continue-on-error', unit)
+        self.assertEqual('${{ strategy.job-total }}', unit['env']['SHARD_COUNT'])
+        self.assertEqual('${{ matrix.shardIndex }}', unit['env']['SHARD_INDEX'])
+        indices = strategy['matrix']['shardIndex']
+        for index in indices:
+            with self.subTest(shard=index):
+                # Capture the actual argv after Bash expands the matrix environment.
+                script = 'xvfb-run() { printf "%s\\n" "$@"; }\n' + unit['run']
+                args = subprocess.check_output(
+                    ['bash', '-eu', '-c', script], text=True,
+                    env=dict(os.environ, SHARD_COUNT=str(len(indices)), SHARD_INDEX=index))
+                self.assertEqual(['-a', 'flutter', 'test', '--total-shards=2',
+                                  f'--shard-index={index}'], args.splitlines())
+
+    def test_only_one_linux_shard_builds_release_artifacts(self):
+        release = workflow(RELEASE)
+        for name in ('Linux bundled Python native integration', 'Package AppImage and deb',
+                     'Verify package checksums', 'Smoke test both Linux packages',
+                     'Upload Linux workflow artifact'):
+            self.assertEqual('matrix.shardIndex == 0', step(release, name).get('if'), name)
+        self.assertEqual(step(release, 'Upload Linux workflow artifact')['with']['name'],
+                         step(release, 'Download Linux assets', 'publish')['with']['name'])
 
     def test_embedded_shell_and_python_have_valid_syntax(self):
         for filename in (CI, RELEASE):
@@ -295,10 +330,13 @@ class LinuxWorkflowTests(unittest.TestCase):
             package = root / 'package'
             app = package / 'opt/webhtv-pc'
             for directory in ('lib', 'data', 'runtime/node', 'sidecars/spider-host-python',
-                              'sidecars/spider-host-js', 'sidecars/spider-host-jvm'):
+                              'sidecars/spider-host-js', 'sidecars/spider-host-jvm/lib'):
                 (app / directory).mkdir(parents=True, exist_ok=True)
             for relative in ('sidecars/spider-host-python/host.py', 'sidecars/spider-host-js/host.js',
-                             'sidecars/spider-host-jvm/host.jar'):
+                             'sidecars/spider-host-jvm/host.jar',
+                             'sidecars/spider-host-jvm/lib/chicory-runtime-android.jar',
+                             'sidecars/spider-host-jvm/lib/LICENSE-Chicory.txt',
+                             'sidecars/spider-host-jvm/lib/LICENSE-FongMi.txt'):
                 (app / relative).write_text('fixture')
             node = app / 'runtime/node/node'
             node.write_text('#!/bin/sh\necho fixture-node\n')
@@ -317,7 +355,7 @@ int main(void) {
   char path[4096]; if (!getcwd(path, sizeof(path))) return 1;
   const char *mode = getenv("FIXTURE_MODE");
   const char *version = mode && !strcmp(mode, "invalid-python-version") ? "3.14.9" : "3.14.10";
-  printf("{\"version\":\"%s\",\"prefix\":\"%s\",\"modules\":[\"%s/requests\",\"%s/Crypto\",\"%s/lxml\",\"%s/bs4\"]}\n", version, path, path, path, path, path);
+  printf("{\"version\":\"%s\",\"prefix\":\"%s\",\"modules\":[\"%s/requests\",\"%s/Crypto\",\"%s/lxml\",\"%s/bs4\",\"%s/cryptography\",\"%s/numpy\",\"%s/pywasm\"]}\n", version, path, path, path, path, path, path, path, path);
   return 0;
 }
 ''')

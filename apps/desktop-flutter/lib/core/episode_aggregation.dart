@@ -4,12 +4,68 @@ import 'protocol.dart';
 import 'tmdb_title.dart'
     show isAncillaryEpisode, parseChineseNumber, sourceEpisodeNumber;
 
-/// 自动刮削只使用源名中可确证的单集号，不使用播放列表位置。
+/// 提取综艺播出日期（`YYYY-MM-DD`）；忽略目录前缀，存在多个不同日期或无效日期返回空串。
+String episodeAirDate(String name) {
+  final slash = mathMaxIndex(name.lastIndexOf('/'), name.lastIndexOf(r'\'));
+  final fileName = slash >= 0 ? name.substring(slash + 1) : name;
+  final text = _episodeSourceText(fileName);
+  final dates = <String>{};
+  for (final match in _airDatePattern.allMatches(text)) {
+    final year = int.parse(match.group(1) ?? match.group(4) ?? match.group(7)!);
+    final month = int.parse(
+      match.group(2) ?? match.group(5) ?? match.group(8)!,
+    );
+    final day = int.parse(match.group(3) ?? match.group(6) ?? match.group(9)!);
+    if (year < 1950 || year > 2100 || month < 1 || month > 12 || day < 1) {
+      continue;
+    }
+    final maxDay = DateTime(year, month + 1, 0).day;
+    if (day > maxDay) continue;
+    final mm = month.toString().padLeft(2, '0');
+    final dd = day.toString().padLeft(2, '0');
+    dates.add('$year-$mm-$dd');
+  }
+  return dates.length == 1 ? dates.single : '';
+}
+
+int mathMaxIndex(int a, int b) => a > b ? a : b;
+
+final _airDatePattern = RegExp(
+  r'(?<!\d)(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?!\d)'
+  r'|(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)'
+  r'|(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日',
+);
+
+/// 提取综艺内容版本标签（`member` / `extra` / `pure` / `behind`，多个按字母排序）。
+String episodeVarietyVariant(String name) {
+  final text = _episodeSourceText(name);
+  final tags = <String>{};
+  if (_varietyMember.hasMatch(text)) tags.add('member');
+  if (_varietyExtra.hasMatch(text)) tags.add('extra');
+  if (_varietyPure.hasMatch(text)) tags.add('pure');
+  if (_varietyBehind.hasMatch(text)) tags.add('behind');
+  if (tags.isEmpty) return '';
+  final sorted = tags.toList()..sort();
+  return sorted.join('+');
+}
+
+final _varietyMember = RegExp(
+  r'会员版|會員版|会员专享|會員專享|大会员版|大會員版|会员抢先|會員搶先|(?<![a-z0-9])vip版',
+  caseSensitive: false,
+);
+final _varietyExtra = RegExp(r'加更版|加更|衍生版|超长版|超長版');
+final _varietyPure = RegExp(r'纯享版|純享版|舞台纯享|舞台純享|纯享|純享');
+final _varietyBehind = RegExp(r'未播片段|未播|幕后花絮|幕後花絮|幕后|幕後');
+
+/// 自动刮削只使用源名中可确证的单集号，不使用播放列表位置；
+/// 综艺播出日期集与会员/加更/纯享/幕后变体不映射为 TMDB 单集坐标（`isApiSafe` 守卫）。
 int metadataEpisodeNumber(String name) {
   final text = _episodeSourceText(name);
   if (isAncillaryEpisode(text) ||
       _parts(text).length > 1 ||
-      _episodeRange.hasMatch(text)) {
+      _episodeRange.hasMatch(text) ||
+      episodeAirDate(text).isNotEmpty ||
+      episodeVarietyVariant(text).isNotEmpty) {
     return -1;
   }
   return _identity(VodEpisode(name: name, url: ''))?.episode ??
@@ -230,10 +286,15 @@ abstract final class EpisodeAggregation {
           ? sourceIndices[i]
           : i;
       final identity = _identity(episode);
-      var key = identity == null
-          ? '$scope|unknown:$sourceIndex'
-          : '$scope|S${identity.season}E${identity.episode}|${_contentPart(episode.name)}';
-      if (identity == null && grouped.containsKey(key)) {
+      final airDate = episodeAirDate(episode.name);
+      final variant = episodeVarietyVariant(episode.name);
+      final part = _contentPart(episode.name);
+      var key = identity != null
+          ? '$scope|S${identity.season}E${identity.episode}|$part|${airDate.isEmpty ? '' : '@$airDate'}|$variant'
+          : airDate.isNotEmpty
+          ? '$scope|date:$airDate|$part|$variant'
+          : '$scope|unknown:$sourceIndex';
+      if (identity == null && airDate.isEmpty && grouped.containsKey(key)) {
         key = '$key:$i';
       }
       identities[key] =
@@ -341,8 +402,9 @@ String _episodeSourceText(String name) => EpisodeFileSize.strip(name)
     );
     if (number != null) seasons.add(number);
   }
-  if (RegExp(r'^\d{1,3}$').hasMatch(text)) {
-    final number = int.parse(text);
+  final numeric = _numericEpisode.firstMatch(text);
+  if (numeric != null) {
+    final number = int.parse(numeric.group(1)!);
     if (!const {480, 576, 720}.contains(number)) numbers.add(number);
   }
   if (numbers.length > 1 ||
@@ -381,6 +443,11 @@ int _explicitSeason(String name) {
   return seasons.length == 1 ? seasons.single : -1;
 }
 
+// 06_4K 和 06 是同一集。只允许明确的画质后缀，不能凭数字前缀合并范围或任意标题。
+final _numericEpisode = RegExp(
+  r'^(\d{1,3})(?:[._\s-]+(?:[48]k|(?:480|720|1080|2160|4320)p|1080i|[fu]hd))?$',
+  caseSensitive: false,
+);
 final _seasonEpisode = RegExp(
   r'(?<![a-z0-9])s(\d{1,2})[-._\s]*e(\d{1,3})(?!\d)',
   caseSensitive: false,

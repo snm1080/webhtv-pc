@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
@@ -18,7 +19,10 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'dart:io';
 
 import '../core/lut.dart';
+import '../core/anime4k.dart';
+import '../core/media_spec.dart';
 import '../core/mpv_properties.dart';
+import '../core/mpv_subtitle_track_cache.dart';
 import '../core/mpv_start_option.dart';
 import '../core/playback_diagnostics.dart';
 import '../core/playback_open_policy.dart';
@@ -201,6 +205,7 @@ class PlayerController extends ChangeNotifier {
     SubtitleLoader? subtitleLoader,
     PlayerThumbnailService? thumbnailService,
     this.onSeek,
+    double initialRate = 1,
     double? initialVolume,
     double initialResumeVolume = 100,
     this.onVolumeChanged,
@@ -212,6 +217,7 @@ class PlayerController extends ChangeNotifier {
        _player = player ?? _createPlayer(core, observeEditedHlsTimelineFor),
        _thumbnails = thumbnailService ?? PlayerThumbnailService(),
        _subtitleLoader = subtitleLoader ?? SubtitleService() {
+    _preferredRate = initialRate.clamp(0.25, 4.0);
     _volume = _safeVolume(initialVolume ?? 100);
     _volumeBeforeMute = _safeVolume(initialResumeVolume);
     if (_volume > 0) _volumeBeforeMute = _volume;
@@ -308,6 +314,10 @@ class PlayerController extends ChangeNotifier {
 
   /// 引擎真实上报的位置（见 [_enginePosition]）。
   Duration get enginePosition => _enginePosition;
+
+  /// 只有原生位置流到达才递增，普通 UI 通知不代表收到了新帧。
+  int _enginePositionRevision = 0;
+  int get enginePositionRevision => _enginePositionRevision;
 
   /// 引擎是否上报过真实位置（换媒体后要先清掉）。
   bool _enginePositionSeen = false;
@@ -410,6 +420,14 @@ class PlayerController extends ChangeNotifier {
   bool _volumeOverridden = false;
   Future<void> _volumeQueue = Future<void>.value();
   double _rate = 1.0;
+  double _preferredRate = 1.0;
+  double? _temporaryRate;
+  int _rateRevision = 0;
+  Future<void> _rateWrites = Future<void>.value();
+
+  /// Session intent, never inferred from delayed engine rate events.
+  double get preferredRate => _preferredRate;
+  double get _desiredRate => _temporaryRate ?? _preferredRate;
   String? _currentUrl;
   PlayerLoadOutcome? _lastOutcome;
 
@@ -428,6 +446,8 @@ class PlayerController extends ChangeNotifier {
   String? get lastPrefetchError => _lastPrefetchError;
 
   /// media-kit 在媒体打开后持续上报的真实媒体元数据。
+  bool _mediaSpecsReady = false;
+  int _mediaSpecsGeneration = 0;
   VideoParams _videoParams = const VideoParams();
   AudioParams _audioParams = const AudioParams();
   Tracks _tracks = const Tracks();
@@ -532,6 +552,64 @@ class PlayerController extends ChangeNotifier {
   String? get lastEngineError => _lastEngineError;
   int get playbackErrorRevision => _playbackErrorRevision;
   String? get playbackErrorMessage => _playbackErrorMessage;
+
+  /// Called before asynchronous URL resolution, not just before engine open.
+  void invalidateMediaSpecs({bool notify = true}) {
+    _mediaSpecsReady = false;
+    _mediaSpecsGeneration++;
+    if (notify) notifyListeners();
+  }
+
+  List<MediaSpecBadge> get currentMediaSpecs {
+    if (!_mediaSpecsReady || _disposed) return const [];
+    final current = _player.state;
+    final videoTracks = current.tracks.video
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+    final audioTracks = current.tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+    final videoId = current.track.video.id;
+    final audioId = current.track.audio.id;
+    final selectedVideo = videoTracks.where((t) => t.id == videoId).toList();
+    final selectedAudio = audioTracks.where((t) => t.id == audioId).toList();
+    final videoEnabled =
+        videoId != 'no' &&
+        (selectedVideo.length == 1 ||
+            (videoId == 'auto' && videoTracks.isNotEmpty));
+    final audioEnabled =
+        audioId != 'no' &&
+        (selectedAudio.length == 1 ||
+            (audioId == 'auto' && audioTracks.isNotEmpty));
+    final videoCodec = selectedVideo.length == 1
+        ? selectedVideo.single.codec
+        : videoId == 'auto' &&
+              videoTracks.length == 1 &&
+              (current.width != null ||
+                  current.videoParams.dw != null ||
+                  current.videoParams.w != null)
+        ? videoTracks.single.codec
+        : null;
+    final audioCodec = selectedAudio.length == 1
+        ? selectedAudio.single.codec
+        : audioId == 'auto' &&
+              audioTracks.length == 1 &&
+              current.audioParams.channels != null
+        ? audioTracks.single.codec
+        : null;
+    return measuredMediaSpecs(
+      width: videoEnabled
+          ? current.width ?? current.videoParams.dw ?? current.videoParams.w
+          : null,
+      height: videoEnabled
+          ? current.height ?? current.videoParams.dh ?? current.videoParams.h
+          : null,
+      videoCodec: videoEnabled ? videoCodec : null,
+      audioCodec: audioEnabled ? audioCodec : null,
+      channels: audioEnabled ? current.audioParams.channels : null,
+    );
+  }
+
   VideoParams get videoParams => _videoParams;
   AudioParams get audioParams => _audioParams;
   Tracks get tracks => _tracks;
@@ -596,7 +674,7 @@ class PlayerController extends ChangeNotifier {
   /// 两边同一套标识才不用来回剥前缀。
   List<PlayerTrackInfo> get embeddedSubtitleTrackInfos => <PlayerTrackInfo>[
     for (final track in _tracks.subtitle)
-      if (isRealSubtitleTrackId(track.id))
+      if (isRealSubtitleTrackId(track.id) && !_isExternalSubtitleTrack(track))
         PlayerTrackInfo(
           id: 'embedded:${track.id}',
           title: track.title ?? '',
@@ -612,16 +690,90 @@ class PlayerController extends ChangeNotifier {
   /// 把 `embedded:1` 写下去会被白名单直接拒掉。
   ///
   /// 轨道记忆也取这份：菜单 id 拼过前缀，引擎原文才做得了 title/language 回落。
-  List<PlayerTrackInfo> get rawSubtitleTrackInfos => <PlayerTrackInfo>[
-    for (final track in _tracks.subtitle)
-      if (isRealSubtitleTrackId(track.id))
+  static final RegExp _numericSubtitleTrackIdPattern = RegExp(
+    r'^[1-9]\d{0,3}$',
+  );
+
+  static bool _isValidNumericSubtitleTrackId(String id) =>
+      _numericSubtitleTrackIdPattern.hasMatch(id.trim());
+
+  List<PlayerTrackInfo> get rawSubtitleTrackInfos {
+    final seen = <String>{};
+    final tracks = <PlayerTrackInfo>[];
+    for (final track in _tracks.subtitle) {
+      final trackId = track.id.trim();
+      if (!_isValidNumericSubtitleTrackId(trackId) || track.uri || track.data) {
+        continue;
+      }
+      if (!seen.add(trackId)) continue;
+      final externalOption = _externalOptionForTrackId(trackId);
+      tracks.add(
         PlayerTrackInfo(
-          id: track.id,
-          title: track.title ?? '',
-          language: track.language ?? '',
+          id: trackId,
+          title: _rawSubtitleTitle(track, externalOption: externalOption),
+          language: (track.language ?? '').trim().isNotEmpty
+              ? track.language!.trim()
+              : (externalOption?.language ?? ''),
           isDefault: track.isDefault ?? false,
         ),
-  ];
+      );
+    }
+    for (final entry in _externalTrackSources.entries) {
+      final trackId = entry.key.trim();
+      if (!_isValidNumericSubtitleTrackId(trackId) || !seen.add(trackId)) {
+        continue;
+      }
+      final option = _externalOptionForSource(entry.value);
+      tracks.add(
+        PlayerTrackInfo(
+          id: trackId,
+          title: option == null ? '' : _stripSubtitleLanguageSuffix(option),
+          language: option?.language ?? '',
+          isDefault: option?.isDefault ?? false,
+        ),
+      );
+    }
+    return tracks;
+  }
+
+  SubtitleOption? _externalOptionForSource(String source) {
+    for (final option in _externalSubtitleOptions) {
+      if (option.url == source) return option;
+    }
+    return null;
+  }
+
+  SubtitleOption? _externalOptionForTrackId(String trackId) {
+    final source = _externalTrackSources[trackId.trim()];
+    if (source == null) return null;
+    return _externalOptionForSource(source);
+  }
+
+  static String _stripSubtitleLanguageSuffix(SubtitleOption option) {
+    final label = option.label.trim();
+    final lang = option.language.trim();
+    if (lang.isNotEmpty) {
+      final suffix = '（$lang）';
+      if (label.endsWith(suffix) && label.length > suffix.length) {
+        return label.substring(0, label.length - suffix.length).trim();
+      }
+    }
+    return label;
+  }
+
+  String _rawSubtitleTitle(
+    SubtitleTrack track, {
+    SubtitleOption? externalOption,
+  }) {
+    final option = externalOption ?? _externalOptionForTrackId(track.id);
+    if (option != null) {
+      final stripped = _stripSubtitleLanguageSuffix(option);
+      if (stripped.isNotEmpty) return stripped;
+    }
+    final title = (track.title ?? '').trim();
+    if (title.isNotEmpty) return title;
+    return '';
+  }
 
   /// 音轨菜单（Phase 9）。空表表示引擎尚未上报轨道。
   List<PlayerTrackOption> get audioTrackOptions => buildPlayerTrackOptions(
@@ -702,32 +854,125 @@ class PlayerController extends ChangeNotifier {
   ///
   /// 失败不抛：不是 [NativePlayer]、被白名单拒、回读不匹配都只落日志 + 返回
   /// false，原因从 [rejectedMpvProperties] 可读（与偏移同一口径）；播放不受影响。
+  /// 是否支持双字幕（仅 NativePlayer / MPV 支持 `secondary-sid`）。
+  bool get supportsSecondarySubtitle => _player.platform is NativePlayer;
+
+  /// 当前会话内核已确认生效的次字幕轨 id（`no` 表示关闭）。
+  String get secondarySubtitleId => _secondarySubtitleId;
+
+  /// Decoded external document for the confirmed secondary track in this session.
+  /// Embedded/automatic/off tracks have no full text snapshot; this never loads I/O.
+  SubtitleDocument? get secondarySubtitleDocument {
+    if (_disposed ||
+        !_isValidNumericSubtitleTrackId(_secondarySubtitleId) ||
+        _secondarySubtitleId == primarySubtitleTrackId) {
+      return null;
+    }
+    final source = _externalTrackSources[_secondarySubtitleId];
+    final loaded = source == null ? null : _loadedExternalSubtitles[source];
+    return loaded?.trackId == _secondarySubtitleId ? loaded?.document : null;
+  }
+
+  /// 当前主字幕对应的引擎轨道 id（用于剔除次字幕候选和同轨碰撞判定）。
+  String get primarySubtitleTrackId {
+    final selected = _selectedSubtitle;
+    if (selected != null) {
+      if (selected.id == SubtitleOption.offId) return '';
+      if (selected.id.startsWith('embedded:')) {
+        final id = selected.id.substring('embedded:'.length).trim();
+        return _isValidNumericSubtitleTrackId(id) ? id : '';
+      }
+      if (selected.isExternal) {
+        final loadedId = loadedExternalTrackIdFor(selected.url);
+        if (loadedId != null && _isValidNumericSubtitleTrackId(loadedId)) {
+          return loadedId;
+        }
+      }
+    }
+    final engineId = _player.state.track.subtitle.id.trim();
+    return _isValidNumericSubtitleTrackId(engineId) ? engineId : '';
+  }
+
+  /// 已加载到 MPV 的外挂字幕对应的数值轨道 id（未加载返回 null）。
+  String? loadedExternalTrackIdFor(String? url) {
+    final source = url?.trim() ?? '';
+    if (source.isEmpty) return null;
+    return _loadedExternalSubtitles[source]?.trackId;
+  }
+
+  /// 按 MPV 轨道 id 查找已加载的外挂字幕条目（内嵌轨返回 null）。
+  SubtitleOption? externalSubtitleForTrackId(String trackId) =>
+      _externalOptionForTrackId(trackId);
+
+  String _secondarySubtitleId = secondarySubtitleOffId;
+
   Future<bool> selectSecondarySubtitle(String id) async {
     if (_disposed) return false;
     if (id.trim().isEmpty) return false;
-    final target = normalizeSecondarySubtitleId(
-      selectedId: id,
-      primaryId: _player.state.track.subtitle.id,
-    );
+    final session = _subtitleSession;
     final platform = _player.platform;
     if (platform is! NativePlayer) {
-      debugPrint('mpv 次字幕未生效：当前平台不是 NativePlayer（secondary-sid=$target）');
+      _rejectedMpvProperties = const [];
+      debugPrint('mpv 次字幕未生效：当前平台不是 NativePlayer（secondary-sid=${id.trim()}）');
       return false;
     }
-    final result = await writeMpvPropertyValue(
-      key: _secondarySidKey,
-      value: target,
-      setProperty: (key, value) => platform.setProperty(key, value),
-      getProperty: (key) => platform.getProperty(key),
-    );
-    final rejection = result.rejection;
-    _rejectedMpvProperties = rejection == null
-        ? const []
-        : <MpvPropertyRejection>[rejection];
-    if (rejection != null) {
-      debugPrint('mpv 属性未生效：${rejection.describe()}');
-    }
-    return result.applied;
+    return _serializeSubtitleWrite(() async {
+      if (_disposed || session != _subtitleSession) return false;
+      var primary = primarySubtitleTrackId;
+      if (primary.isEmpty) {
+        final nativeSid = await _readNativeProperty(platform, 'sid');
+        if (_isValidNumericSubtitleTrackId(nativeSid)) primary = nativeSid;
+      }
+      if (_disposed || session != _subtitleSession) return false;
+      final target = normalizeSecondarySubtitleId(
+        selectedId: id,
+        primaryId: primary,
+      );
+      final filtered = filterMpvProperties({_secondarySidKey: target});
+      if (!filtered.accepted.containsKey(_secondarySidKey)) {
+        _rejectedMpvProperties = filtered.rejected;
+        return false;
+      }
+      if (target != secondarySubtitleOffId && target != 'auto') {
+        var exists = rawSubtitleTrackInfos.any((track) => track.id == target);
+        if (!exists) {
+          final nativeTracks = await _readNativeSubtitleTracks(platform);
+          if (_disposed || session != _subtitleSession) return false;
+          exists = nativeTracks.any(
+            (track) => track.type == 'sub' && track.id == target,
+          );
+        }
+        if (!exists) {
+          final rejection = MpvPropertyRejection(
+            key: _secondarySidKey,
+            value: target,
+            reason: '字幕轨 $target 不存在',
+          );
+          _rejectedMpvProperties = <MpvPropertyRejection>[rejection];
+          debugPrint('mpv 属性未生效：${rejection.describe()}');
+          return false;
+        }
+      }
+      final result = await writeMpvPropertyValue(
+        key: _secondarySidKey,
+        value: target,
+        setProperty: (key, value) => platform.setProperty(key, value),
+        getProperty: (key) => platform.getProperty(key),
+      );
+      if (_disposed || session != _subtitleSession) return false;
+      final rejection = result.rejection;
+      _rejectedMpvProperties = rejection == null
+          ? const []
+          : <MpvPropertyRejection>[rejection];
+      if (rejection != null) {
+        debugPrint('mpv 属性未生效：${rejection.describe()}');
+      }
+      if (result.applied) {
+        _secondarySubtitleId = target;
+        notifyListeners();
+      }
+      return result.applied;
+    });
   }
 
   /// 最近一次被白名单拦下的属性（诊断用）。
@@ -748,22 +993,51 @@ class PlayerController extends ChangeNotifier {
   /// `tone-mapping=bogus` 回 `rc=-9`）不会抛异常。所以可验证的属性写完要
   /// 回读比对，把"静默没写进去"如实算成没生效。被丢弃与被内核拒绝的项都从
   /// [rejectedMpvProperties] 可读。
-  Future<bool> applyMpvProperties(Map<String, String> properties) async {
+  Future<void> _nativePropertyWriteQueue = Future<void>.value();
+
+  Future<bool> _enqueueNativePropertyWrite(Future<bool> Function() write) {
+    final operation = _nativePropertyWriteQueue.then<bool>((_) async {
+      if (_disposed) return false;
+      return write();
+    });
+    _nativePropertyWriteQueue = operation.then<void>(
+      (_) {},
+      onError: (Object _) {},
+    );
+    return operation;
+  }
+
+  Future<bool> applyMpvProperties(Map<String, String> properties) {
+    final snapshot = Map<String, String>.of(properties);
+    return _enqueueNativePropertyWrite(() => _applyMpvProperties(snapshot));
+  }
+
+  Future<bool> _applyMpvProperties(Map<String, String> properties) async {
     if (_disposed) return false;
     final platform = _player.platform;
     if (platform is! NativePlayer) return false;
     final filtered = filterMpvProperties(properties);
     final rejected = <MpvPropertyRejection>[...filtered.rejected];
     var applied = !filtered.hasRejections;
+    String? writingKey;
     try {
       for (final entry in filtered.accepted.entries) {
         if (_disposed) return false;
+        writingKey = entry.key;
+        if (entry.key == 'af') {
+          _audioFilterAttempt++;
+          _audioFiltersActive = entry.value.isNotEmpty;
+          if (_audioFiltersActive) _audioEnhancementFailureMessage = null;
+        }
         await platform.setProperty(entry.key, entry.value);
         final rule = mpvPropertyRule(entry.key);
         if (rule == null || !rule.verifiable) continue;
         final actual = await platform.getProperty(entry.key);
         if (_readbackMatches(entry.key, entry.value, actual)) continue;
         applied = false;
+        if (entry.key == 'af' && entry.value.isNotEmpty) {
+          await _clearAudioFilters(platform);
+        }
         rejected.add(
           MpvPropertyRejection(
             key: entry.key,
@@ -774,6 +1048,7 @@ class PlayerController extends ChangeNotifier {
         );
       }
     } catch (error) {
+      if (writingKey == 'af') await _clearAudioFilters(platform);
       if (!_disposed) _lastEngineError = '$error';
       _rejectedMpvProperties = rejected;
       return false;
@@ -783,6 +1058,136 @@ class PlayerController extends ChangeNotifier {
       debugPrint('mpv 属性未生效：${rejection.describe()}');
     }
     return applied;
+  }
+
+  bool _audioFiltersActive = false;
+  int _audioFilterAttempt = 0;
+  int? _audioFilterRecoveryAttempt;
+  String? _audioEnhancementFailureMessage;
+  int _audioEnhancementFailureRevision = 0;
+  String? get audioEnhancementFailureMessage => _audioEnhancementFailureMessage;
+  int get audioEnhancementFailureRevision => _audioEnhancementFailureRevision;
+
+  Future<bool> _clearAudioFilters(NativePlayer platform) async {
+    _audioFiltersActive = false;
+    try {
+      await platform.setProperty('af', '');
+      return (await platform.getProperty('af')).isEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _handleAudioFilterError(String message) {
+    if ((!_audioFiltersActive &&
+            _audioEnhancementFailureMessage == null &&
+            _audioFilterRecoveryAttempt == null) ||
+        !RegExp(
+          r'audio filter|dynaudnorm|equalizer|highpass',
+          caseSensitive: false,
+        ).hasMatch(message)) {
+      return false;
+    }
+    if (_audioFiltersActive &&
+        _audioFilterRecoveryAttempt != _audioFilterAttempt &&
+        _player.platform is NativePlayer) {
+      final attempt = _audioFilterAttempt;
+      _audioFilterRecoveryAttempt = attempt;
+      final platform = _player.platform as NativePlayer;
+      unawaited(() async {
+        var bypassed = false;
+        final restored = await _enqueueNativePropertyWrite(() async {
+          if (attempt != _audioFilterAttempt) {
+            bypassed = true;
+            return true;
+          }
+          try {
+            final format = await platform.getProperty(
+              'audio-out-params/format',
+            );
+            // Encoded passthrough cannot run PCM filters; retain them for the
+            // next decoded track instead of treating this as playback failure.
+            if (format.startsWith('spdif-')) {
+              bypassed = true;
+              return true;
+            }
+          } catch (_) {}
+          return _clearAudioFilters(platform);
+        });
+        if (_audioFilterRecoveryAttempt == attempt) {
+          _audioFilterRecoveryAttempt = null;
+        }
+        if (_disposed || bypassed || attempt != _audioFilterAttempt) return;
+        _audioEnhancementFailureMessage = restored
+            ? '音频增强不可用，已恢复原声'
+            : '音频增强不可用，恢复原声失败';
+        _audioEnhancementFailureRevision++;
+        notifyListeners();
+      }());
+    }
+    return true;
+  }
+
+  bool _anime4kActive = false;
+  int _anime4kAttempt = 0;
+  String? _anime4kFailureMessage;
+  int _anime4kFailureRevision = 0;
+  String? get anime4kFailureMessage => _anime4kFailureMessage;
+  int get anime4kFailureRevision => _anime4kFailureRevision;
+
+  /// Dedicated shader-list channel: it never changes the restricted vf LUT graph.
+  Future<bool> applyAnime4kShaderPaths(List<String> paths) {
+    final snapshot = List<String>.of(paths);
+    return _enqueueNativePropertyWrite(
+      () => _applyAnime4kShaderPaths(snapshot),
+    );
+  }
+
+  Future<bool> _applyAnime4kShaderPaths(List<String> paths) async {
+    if (_disposed) return false;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) {
+      return paths.isEmpty && !_anime4kActive;
+    }
+    if (paths.isNotEmpty) {
+      _anime4kAttempt++;
+      _anime4kFailureMessage = null;
+      _anime4kActive = true;
+    } else {
+      _anime4kActive = false;
+    }
+    final applied = await writeAnime4kShaders(
+      paths,
+      windows: Platform.isWindows,
+      write: (argument) => platform.setProperty('glsl-shaders', argument),
+      read: () => platform.getProperty('glsl-shaders'),
+    );
+    return applied && (paths.isEmpty || _anime4kActive);
+  }
+
+  bool _handleAnime4kError(String message) {
+    if (!isAnime4kShaderError(message) ||
+        (!_anime4kActive && _anime4kFailureMessage == null)) {
+      return false;
+    }
+    if (_anime4kActive) {
+      _anime4kActive = false;
+      _anime4kFailureMessage = 'Anime4K 着色器不可用';
+      final attempt = _anime4kAttempt;
+      unawaited(() async {
+        final restored = await _enqueueNativePropertyWrite(() async {
+          if (attempt != _anime4kAttempt) return false;
+          return _applyAnime4kShaderPaths(const []);
+        });
+        if (_disposed || attempt != _anime4kAttempt) return;
+        _anime4kFailureMessage = restored
+            ? 'Anime4K 着色器不可用，已恢复原画'
+            : 'Anime4K 着色器不可用，恢复原画失败';
+        _anime4kFailureRevision++;
+        notifyListeners();
+      }());
+    }
+    return true;
   }
 
   /// 回读口径：偏移类属性按 1 ms 容差比，其余按严格相等。
@@ -866,6 +1271,11 @@ class PlayerController extends ChangeNotifier {
       return measured;
     }
     final platform = _player.platform;
+    if (platform is MdkPlatformPlayer) {
+      final measured = platform.networkBytesPerSecond;
+      _setBytesPerSecond(measured);
+      return measured;
+    }
     if (platform is! NativePlayer) {
       _setBytesPerSecond(null);
       return null;
@@ -1001,6 +1411,38 @@ class PlayerController extends ChangeNotifier {
   /// 轨表也能立即反映出来（Windows 实测，见 phase3 字幕集成测试）。
   /// 宿主先自己带 Header 拉取文本再落盘，因此不会把 Header 泄漏给播放器。
   final Map<String, SubtitleOption> _externalTrackFiles = {};
+  final Map<String, SubtitleDocument> _externalTrackDocuments = {};
+  final Map<String, ({String path, SubtitleDocument document, String trackId})>
+  _loadedExternalSubtitles = {};
+  final Map<String, String> _externalTrackSources = {};
+  final Set<String> _sessionSubtitleFiles = {};
+  final Set<String> _retiredSubtitleFiles = {};
+  final MpvSubtitleTrackCache _mpvSubtitleTrackCache = MpvSubtitleTrackCache();
+  Future<void> _subtitleWrites = Future<void>.value();
+  int _pendingSubtitleWrites = 0;
+  int _subtitleSession = 0;
+  int _subtitleSelection = 0;
+
+  static bool _sameSubtitle(SubtitleOption? left, SubtitleOption? right) =>
+      identical(left, right) ||
+      (left != null &&
+          right != null &&
+          left.id == right.id &&
+          left.kind == right.kind &&
+          left.url == right.url &&
+          left.label == right.label &&
+          left.language == right.language &&
+          left.format == right.format &&
+          left.isDefault == right.isDefault &&
+          left.isForced == right.isForced &&
+          left.providerId == right.providerId &&
+          left.sourceLabel == right.sourceLabel);
+
+  bool _isExternalSubtitleTrack(SubtitleTrack track) =>
+      track.uri ||
+      track.data ||
+      _externalTrackFiles.containsKey(track.id) ||
+      _externalTrackSources.containsKey(track.id);
 
   /// 字幕菜单（外挂 + 内嵌 + 关闭），供播放器页展示（§17.3）。
   List<SubtitleOption> get subtitleOptions =>
@@ -1026,12 +1468,34 @@ class PlayerController extends ChangeNotifier {
   void setExternalSubtitles(
     List<SubtitleInfo> subs, {
     void Function(SubtitleInfo sub, String reason)? onDiscard,
+    String providerId = '',
+    String sourceLabel = '',
   }) {
     if (_disposed) return;
-    final options = externalSubtitleOptions(subs, onDiscard: onDiscard);
+    final options = externalSubtitleOptions(
+      subs,
+      onDiscard: onDiscard,
+      providerId: providerId,
+      sourceLabel: sourceLabel,
+    );
     if (_disposed) return;
-    if (listEquals(options, _externalSubtitleOptions)) return;
+    if (options.length == _externalSubtitleOptions.length &&
+        Iterable<int>.generate(options.length).every(
+          (index) =>
+              _sameSubtitle(options[index], _externalSubtitleOptions[index]),
+        )) {
+      return;
+    }
     _externalSubtitleOptions = options;
+    for (final entry in _externalTrackFiles.entries.toList()) {
+      final current = options.where((option) => option.url == entry.value.url);
+      if (current.isNotEmpty) _externalTrackFiles[entry.key] = current.first;
+    }
+    final selected = _selectedSubtitle;
+    if (selected?.isExternal == true) {
+      final current = options.where((option) => option.url == selected!.url);
+      if (current.isNotEmpty) _selectedSubtitle = current.first;
+    }
     notifyListeners();
   }
 
@@ -1048,6 +1512,69 @@ class PlayerController extends ChangeNotifier {
     return selectSubtitle(option, headers: headers);
   }
 
+  // Generated tracks use playback-local identities. They never go through the
+  // URL loader or carry authentication headers from the original subtitle.
+  final _translations = <String, SubtitleDocument>{};
+
+  Future<bool> applyTranslatedSubtitle(String text, String format) async {
+    if (_disposed ||
+        !const {'srt', 'vtt', 'ass', 'ssa'}.contains(format) ||
+        text.trim().isEmpty ||
+        text.length > maxSubtitleBytes) {
+      return false;
+    }
+    final size = utf8.encode(text).length;
+    if (size > maxSubtitleBytes) return false;
+    for (final option in _externalSubtitleOptions) {
+      final cached = _translations[option.url];
+      if (cached != null && cached.format == format && cached.text == text) {
+        return selectSubtitle(option);
+      }
+    }
+    // Bound temporary media even when translating the same track many times.
+    if (_translations.length >= 8) return false;
+    final source =
+        'webhtv-translation:$_subtitleSession/${_subtitleSelection + 1}.$format';
+    _translations[source] = SubtitleDocument(
+      text: text,
+      format: format,
+      sourceUrl: source,
+      encoding: 'utf-8',
+      byteLength: size,
+    );
+    final ok = await selectSubtitle(
+      SubtitleOption(
+        id: source,
+        label: '译文 ${_translations.length}',
+        sourceLabel: '字幕翻译',
+        kind: SubtitleSourceKind.external,
+        format: format,
+        url: source,
+      ),
+    );
+    if (!ok) _translations.remove(source);
+    return ok;
+  }
+
+  Future<SubtitleDocument> _subtitleDocumentFor(
+    SubtitleOption option,
+    Map<String, String> headers,
+  ) async {
+    final source = option.url?.trim() ?? '';
+    if (source.startsWith('webhtv-translation:')) {
+      return _translations[source] ?? (throw StateError('译轨已过期'));
+    }
+    return _subtitleLoader.load(
+      SubtitleInfo(
+        url: source,
+        name: option.label,
+        lang: option.language,
+        format: option.format,
+      ),
+      headers: headers,
+    );
+  }
+
   /// 选择字幕轨（关闭 / 内嵌 / 外挂）。
   ///
   /// 任何失败都只落到 [subtitleError]，**不抛出、不影响视频播放**（§10.4）。
@@ -1056,69 +1583,704 @@ class PlayerController extends ChangeNotifier {
     Map<String, String> headers = const {},
   }) async {
     if (_disposed) return false;
+    final session = _subtitleSession;
+    final selection = ++_subtitleSelection;
+    bool isCurrent() =>
+        !_disposed &&
+        session == _subtitleSession &&
+        selection == _subtitleSelection;
     _subtitleBusy = true;
     _subtitleError = null;
     notifyListeners();
     try {
-      if (_disposed) return false;
+      final platform = _player.platform;
       if (option.id == SubtitleOption.offId) {
-        await _player.setSubtitleTrack(SubtitleTrack.no());
-        if (!_disposed) _selectedSubtitle = SubtitleOption.off;
+        final previous = _player.state.track.subtitle;
+        await _serializeSubtitleWrite(
+          () => _player.setSubtitleTrack(SubtitleTrack.no()),
+        );
+        if (!isCurrent()) {
+          await _serializeSubtitleWrite(
+            () => _player.setSubtitleTrack(previous),
+          );
+          return false;
+        }
+        _selectedSubtitle = SubtitleOption.off;
+        _selectedSubtitleDocument = null;
         return true;
       }
       if (option.isExternal) {
-        final document = await _subtitleLoader.load(
-          SubtitleInfo(
-            url: option.url ?? '',
-            name: option.label,
-            lang: option.language,
-            format: option.format,
-          ),
+        if (platform is NativePlayer &&
+            await _supportsNativeSubtitleCommands(platform)) {
+          if (!isCurrent()) return false;
+          try {
+            return await _selectNativeExternalSubtitle(
+              platform,
+              option,
+              headers: headers,
+              session: session,
+              isCurrent: isCurrent,
+            );
+          } on UnsupportedError {
+            // Fall back to setSubtitleTrack on narrow NativePlayer fakes.
+          } on NoSuchMethodError {
+            // Fall back to setSubtitleTrack on narrow NativePlayer fakes.
+          }
+        }
+        return await _selectExternalSubtitleWithPlayer(
+          option,
           headers: headers,
+          session: session,
+          isCurrent: isCurrent,
         );
-        if (_disposed) return false;
-        final file = await _writeSubtitleFile(document);
-        if (_disposed) {
-          await file.delete();
-          return false;
-        }
-        await _player.setSubtitleTrack(
-          SubtitleTrack.uri(
-            file.path,
-            title: option.label,
-            language: option.language.isEmpty ? 'auto' : option.language,
-          ),
+      }
+      if (!option.id.startsWith('embedded:')) {
+        throw ArgumentError.value(
+          option.id,
+          'option.id',
+          'Unknown subtitle option',
         );
-        if (_disposed) {
-          await file.delete();
-          return true;
-        }
-        _selectedSubtitleDocument = document;
-        _externalTrackFiles[file.path] = option;
-        _selectedSubtitle = option;
-        // 上一份外挂字幕文件已不再需要：保留当前这一份即可。
-        await _pruneSubtitleFiles(option);
-        return true;
       }
       final trackId = option.id.substring('embedded:'.length);
-      await _player.setSubtitleTrack(
-        SubtitleTrack(
-          trackId,
-          option.label,
-          option.language.isEmpty ? null : option.language,
+      if (platform is NativePlayer &&
+          await _supportsNativeSubtitleCommands(platform)) {
+        if (!isCurrent()) return false;
+        try {
+          return await _serializeSubtitleWrite(() async {
+            if (!isCurrent()) return false;
+            final previous = await _readNativeProperty(platform, 'sid');
+            final selected = await _writeNativeSid(
+              platform,
+              trackId,
+              session: session,
+              isCurrent: isCurrent,
+            );
+            if (!selected) {
+              await _restoreNativeSid(platform, previous, session);
+              return false;
+            }
+            await _clearCollidingSecondarySubtitle(platform, trackId, session);
+            _selectedSubtitle = option;
+            _selectedSubtitleDocument = null;
+            _publishNativeSubtitleTrack(platform, trackId, option);
+            return true;
+          });
+        } on UnsupportedError {
+          // Fall back to setSubtitleTrack on narrow NativePlayer fakes.
+        } on NoSuchMethodError {
+          // Fall back to setSubtitleTrack on narrow NativePlayer fakes.
+        }
+      }
+      final previous = _player.state.track.subtitle;
+      await _serializeSubtitleWrite(
+        () => _player.setSubtitleTrack(
+          SubtitleTrack(
+            trackId,
+            option.label,
+            option.language.isEmpty ? null : option.language,
+          ),
         ),
       );
-      if (!_disposed) _selectedSubtitle = option;
+      if (!isCurrent()) {
+        await _serializeSubtitleWrite(() => _player.setSubtitleTrack(previous));
+        return false;
+      }
+      _selectedSubtitle = option;
+      _selectedSubtitleDocument = null;
       return true;
     } catch (error) {
-      if (!_disposed) _subtitleError = describeSubtitleFailure(error);
+      if (isCurrent()) _subtitleError = describeSubtitleFailure(error);
       return false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && selection == _subtitleSelection) {
         _subtitleBusy = false;
         notifyListeners();
       }
     }
+  }
+
+  Future<T> _serializeSubtitleWrite<T>(Future<T> Function() write) {
+    _pendingSubtitleWrites++;
+    final operation = _subtitleWrites.then((_) => write());
+    _subtitleWrites = operation.then<void>(
+      (_) {
+        _pendingSubtitleWrites--;
+      },
+      onError: (Object _, StackTrace _) {
+        _pendingSubtitleWrites--;
+      },
+    );
+    return operation;
+  }
+
+  Future<void> _waitForSubtitleWrites() async {
+    while (_pendingSubtitleWrites > 0) {
+      final pending = _subtitleWrites;
+      await pending;
+    }
+  }
+
+  void _publishNativeSubtitleTrack(
+    NativePlayer player,
+    String id,
+    SubtitleOption option,
+  ) {
+    if (_disposed) return;
+    try {
+      player.state = player.state.copyWith(
+        track: player.state.track.copyWith(
+          subtitle: SubtitleTrack(
+            id,
+            option.label,
+            option.language.isEmpty ? null : option.language,
+          ),
+        ),
+      );
+      // Native sid writes do not update media-kit's selected Track snapshot.
+      // ignore: invalid_use_of_protected_member
+      if (!player.trackController.isClosed) {
+        // ignore: invalid_use_of_protected_member
+        player.trackController.add(player.state.track);
+      }
+    } on NoSuchMethodError {
+      // Narrow NativePlayer fakes may not implement mutable PlatformPlayer state.
+    }
+  }
+
+  Future<String> _readNativeProperty(
+    NativePlayer player,
+    String property,
+  ) async {
+    try {
+      return (await player.getProperty(property)).trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<bool> _supportsNativeSubtitleCommands(NativePlayer player) async {
+    try {
+      final sid = (await player.getProperty('sid')).trim();
+      return sid.isNotEmpty;
+    } on UnsupportedError {
+      return false;
+    } on NoSuchMethodError {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _restoreNativeSid(
+    NativePlayer player,
+    String sid,
+    int session,
+  ) async {
+    if (sid.isEmpty || _disposed || session != _subtitleSession) return;
+    try {
+      await player.setProperty('sid', sid);
+    } catch (_) {
+      // The original selection is best-effort if the media is closing.
+    }
+  }
+
+  Future<void> _restoreNativeSecondarySid(
+    NativePlayer player,
+    String secondarySid,
+    int session,
+  ) async {
+    if (secondarySid.isEmpty || _disposed || session != _subtitleSession) {
+      return;
+    }
+    try {
+      await player.setProperty(_secondarySidKey, secondarySid);
+    } catch (_) {
+      // Best-effort restore if the media is closing.
+    }
+  }
+
+  Future<void> _clearCollidingSecondarySubtitle(
+    NativePlayer player,
+    String primaryTrackId,
+    int session,
+  ) async {
+    if (_disposed || session != _subtitleSession) return;
+    final primary = primaryTrackId.trim();
+    if (primary.isEmpty || !isRealSubtitleTrackId(primary)) return;
+    final actualSecondary = await _readNativeProperty(player, _secondarySidKey);
+    if (_secondarySubtitleId != primary && actualSecondary != primary) return;
+    if (_disposed || session != _subtitleSession) return;
+    try {
+      await player.setProperty(_secondarySidKey, secondarySubtitleOffId);
+    } catch (_) {
+      // Best-effort clear when media is closing.
+    }
+    if (!_disposed && session == _subtitleSession) {
+      _secondarySubtitleId = secondarySubtitleOffId;
+    }
+  }
+
+  Future<bool> _writeNativeSid(
+    NativePlayer player,
+    String trackId, {
+    String? expectedPath,
+    required int session,
+    required bool Function() isCurrent,
+  }) async {
+    final previous = await _readNativeProperty(player, 'sid');
+    final previousSecondary = await _readNativeProperty(
+      player,
+      _secondarySidKey,
+    );
+    final hadSecondaryCollision =
+        _secondarySubtitleId == trackId || previousSecondary == trackId;
+    if (hadSecondaryCollision) {
+      try {
+        await player.setProperty(_secondarySidKey, secondarySubtitleOffId);
+      } catch (_) {
+        // Best-effort clear before switching primary to the colliding track.
+      }
+    }
+    await player.setProperty('sid', trackId);
+    var selected = false;
+    for (var attempt = 0; attempt < 16; attempt++) {
+      if (_disposed || session != _subtitleSession) break;
+      final actual = (await player.getProperty('sid')).trim();
+      final tracks = await _readNativeSubtitleTracks(player);
+      selected =
+          actual == trackId &&
+          tracks.any(
+            (track) =>
+                track.id == trackId &&
+                track.type == 'sub' &&
+                (expectedPath == null ||
+                    track.externalFilename == null ||
+                    track.externalFilename == expectedPath),
+          );
+      if (selected) break;
+      if (attempt < 15) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+    if (!selected) {
+      await _restoreNativeSid(player, previous, session);
+      if (hadSecondaryCollision) {
+        await _restoreNativeSecondarySid(player, previousSecondary, session);
+      }
+      throw StateError('MPV did not confirm subtitle track $trackId');
+    }
+    if (!isCurrent()) {
+      await _restoreNativeSid(player, previous, session);
+      if (hadSecondaryCollision) {
+        await _restoreNativeSecondarySid(player, previousSecondary, session);
+      }
+      return false;
+    }
+    if (hadSecondaryCollision && !_disposed && session == _subtitleSession) {
+      _secondarySubtitleId = secondarySubtitleOffId;
+    }
+    return true;
+  }
+
+  Future<
+    List<({String id, String type, String? externalFilename, bool external})>
+  >
+  _readNativeSubtitleTracks(NativePlayer player) async {
+    final raw = await _readNativeProperty(player, 'track-list');
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final tracks = decoded
+            .whereType<Map>()
+            .map((entry) => _nativeTrack(entry))
+            .whereType<
+              ({
+                String id,
+                String type,
+                String? externalFilename,
+                bool external,
+              })
+            >()
+            .toList(growable: false);
+        if (tracks.isNotEmpty) return tracks;
+      }
+    } catch (_) {
+      // Native string property readers may expose only indexed track properties.
+    }
+    final count =
+        int.tryParse(await _readNativeProperty(player, 'track-list/count')) ??
+        0;
+    final tracks =
+        <({String id, String type, String? externalFilename, bool external})>[];
+    for (var index = 0; index < count.clamp(0, 256); index++) {
+      final prefix = 'track-list/$index/';
+      final id = await _readNativeProperty(player, '${prefix}id');
+      final type = await _readNativeProperty(player, '${prefix}type');
+      final filename = await _readNativeProperty(
+        player,
+        '${prefix}external-filename',
+      );
+      final external =
+          (await _readNativeProperty(player, '${prefix}external')) == 'yes';
+      if (id.isNotEmpty) {
+        tracks.add((
+          id: id,
+          type: type,
+          externalFilename: filename.isEmpty ? null : filename,
+          external: external,
+        ));
+      }
+    }
+    return tracks;
+  }
+
+  ({String id, String type, String? externalFilename, bool external})?
+  _nativeTrack(Map entry) {
+    final id = entry['id']?.toString().trim() ?? '';
+    final type = entry['type']?.toString().trim() ?? '';
+    final filename = entry['external-filename']?.toString().trim() ?? '';
+    final rawExternal = entry['external'];
+    final external =
+        rawExternal == true ||
+        rawExternal?.toString().toLowerCase() == 'yes' ||
+        rawExternal?.toString().toLowerCase() == 'true';
+    if (id.isEmpty || type.isEmpty) return null;
+    return (
+      id: id,
+      type: type,
+      externalFilename: filename.isEmpty ? null : filename,
+      external: external,
+    );
+  }
+
+  bool _sameNativeSubtitleTracks(
+    List<({String id, String type, String? externalFilename, bool external})>
+    left,
+    List<({String id, String type, String? externalFilename, bool external})>
+    right,
+  ) {
+    if (left.length != right.length) return false;
+    for (var index = 0; index < left.length; index++) {
+      final a = left[index];
+      final b = right[index];
+      if (a.id != b.id ||
+          a.type != b.type ||
+          a.externalFilename != b.externalFilename ||
+          a.external != b.external) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<String?> _waitForAddedSubtitleTrack(
+    NativePlayer player,
+    String path,
+    Set<String> previousIds, {
+    required int session,
+    required String previousSid,
+    required bool stableBaseline,
+  }) async {
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (_disposed || session != _subtitleSession) return null;
+      final tracks = await _readNativeSubtitleTracks(player);
+      final subtitles = tracks.where((track) => track.type == 'sub').toList();
+      final newTrack = subtitles
+          .where((track) => !previousIds.contains(track.id))
+          .toList();
+      final matchingFile = subtitles
+          .where((track) => track.externalFilename == path)
+          .toList();
+      if (matchingFile.length == 1) return matchingFile.single.id;
+      final actualSid = await _readNativeProperty(player, 'sid');
+      if (newTrack.length == 1 &&
+          newTrack.single.id != previousSid &&
+          actualSid == newTrack.single.id &&
+          (stableBaseline || newTrack.single.external)) {
+        return newTrack.single.id;
+      }
+      if (attempt < 19) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+    return null;
+  }
+
+  bool _isLikelyHlsOrDash(String? url) {
+    if (url == null) return false;
+    final uri = Uri.tryParse(url);
+    final path = (uri?.path ?? url.split('?').first).toLowerCase();
+    return path.endsWith('.m3u8') ||
+        path.endsWith('.m3u') ||
+        path.endsWith('.mpd');
+  }
+
+  Future<void> _addNativeSubtitle(
+    NativePlayer player, {
+    required String path,
+    required SubtitleOption option,
+  }) async {
+    final demuxer = await _readNativeProperty(player, 'demuxer');
+    final lavfFormat = await _readNativeProperty(player, 'demuxer-lavf-format');
+    final resetOptions =
+        _isLikelyHlsOrDash(_currentUrl) ||
+        demuxer.isNotEmpty ||
+        lavfFormat.isNotEmpty;
+    try {
+      if (resetOptions) {
+        await player.setProperty('demuxer', '');
+        await player.setProperty('demuxer-lavf-format', '');
+      }
+      await player.command([
+        'sub-add',
+        path,
+        'select',
+        option.label,
+        option.language.isEmpty ? 'auto' : option.language,
+      ]);
+    } finally {
+      if (resetOptions) {
+        await player.setProperty('demuxer-lavf-format', lavfFormat);
+        await player.setProperty('demuxer', demuxer);
+      }
+    }
+  }
+
+  SubtitleOption _registerExternalSubtitle(SubtitleOption option) {
+    final existing = _externalSubtitleOptions.indexWhere(
+      (candidate) => candidate.url == option.url,
+    );
+    if (existing >= 0) {
+      final current = _externalSubtitleOptions[existing];
+      final updated = SubtitleOption(
+        id: current.id,
+        label: option.label,
+        kind: SubtitleSourceKind.external,
+        language: option.language,
+        isForced: option.isForced,
+        isDefault: option.isDefault,
+        format: option.format,
+        url: current.url,
+        providerId: option.providerId,
+        sourceLabel: option.sourceLabel,
+      );
+      final copy = List<SubtitleOption>.of(_externalSubtitleOptions);
+      copy.removeAt(existing);
+      copy.insert(0, updated);
+      _externalSubtitleOptions = copy;
+      return updated;
+    }
+    final all = [..._externalSubtitleOptions, option];
+    _externalSubtitleOptions = List<SubtitleOption>.generate(all.length, (
+      index,
+    ) {
+      final candidate = all[index];
+      return SubtitleOption(
+        id: 'external:$index',
+        label: candidate.label,
+        kind: SubtitleSourceKind.external,
+        language: candidate.language,
+        isForced: candidate.isForced,
+        isDefault: candidate.isDefault,
+        format: candidate.format,
+        url: candidate.url,
+        providerId: candidate.providerId,
+        sourceLabel: candidate.sourceLabel,
+      );
+    });
+    return _externalSubtitleOptions.last;
+  }
+
+  void _recordLoadedExternalSubtitle({
+    required String source,
+    required String path,
+    required SubtitleDocument document,
+    required String trackId,
+    required SubtitleOption option,
+  }) {
+    _mpvSubtitleTrackCache.remember(source, trackId);
+    _loadedExternalSubtitles[source] = (
+      path: path,
+      document: document,
+      trackId: trackId,
+    );
+    _externalTrackFiles[path] = option;
+    _externalTrackDocuments[path] = document;
+    _externalTrackSources[trackId] = source;
+    _updateEmbeddedSubtitles(_tracks.subtitle);
+  }
+
+  Future<bool> _selectNativeExternalSubtitle(
+    NativePlayer player,
+    SubtitleOption option, {
+    required Map<String, String> headers,
+    required int session,
+    required bool Function() isCurrent,
+  }) async {
+    final source = option.url?.trim() ?? '';
+    if (source.isEmpty) throw ArgumentError.value(source, 'option.url');
+    final loaded = _loadedExternalSubtitles[source];
+    final cachedId = _mpvSubtitleTrackCache.trackFor(source);
+    if (loaded != null && cachedId == loaded.trackId) {
+      final reused = await _serializeSubtitleWrite<bool?>(() async {
+        if (!isCurrent()) return false;
+        final tracks = await _readNativeSubtitleTracks(player);
+        final exists = tracks.any(
+          (track) =>
+              track.id == cachedId &&
+              track.type == 'sub' &&
+              (track.externalFilename == null ||
+                  track.externalFilename == loaded.path),
+        );
+        if (!exists) return null;
+        final selected = await _writeNativeSid(
+          player,
+          cachedId!,
+          expectedPath: loaded.path,
+          session: session,
+          isCurrent: isCurrent,
+        );
+        if (!selected) return false;
+        await _clearCollidingSecondarySubtitle(player, cachedId, session);
+        final registered = _registerExternalSubtitle(option);
+        _externalTrackFiles[loaded.path] = registered;
+        _selectedSubtitle = registered;
+        _selectedSubtitleDocument = loaded.document;
+        _publishNativeSubtitleTrack(player, cachedId, registered);
+        return true;
+      });
+      if (reused != null) return reused;
+    }
+    final document = await _subtitleDocumentFor(option, headers);
+    if (!isCurrent()) return false;
+    final file = await _writeSubtitleFile(document);
+    _sessionSubtitleFiles.add(file.path);
+    if (!isCurrent()) {
+      _sessionSubtitleFiles.remove(file.path);
+      await _deleteSubtitleFiles([file.path]);
+      return false;
+    }
+    return _serializeSubtitleWrite(() async {
+      if (!isCurrent()) {
+        _sessionSubtitleFiles.remove(file.path);
+        await _deleteSubtitleFiles([file.path]);
+        return false;
+      }
+      final previous = await _readNativeProperty(player, 'sid');
+      final firstSnapshot = await _readNativeSubtitleTracks(player);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      final before = await _readNativeSubtitleTracks(player);
+      final stableBaseline = _sameNativeSubtitleTracks(firstSnapshot, before);
+      final beforeIds = before.map((track) => track.id).toSet();
+      try {
+        await _addNativeSubtitle(player, path: file.path, option: option);
+        if (session != _subtitleSession) return false;
+        final trackId = await _waitForAddedSubtitleTrack(
+          player,
+          file.path,
+          beforeIds,
+          session: session,
+          previousSid: previous,
+          stableBaseline: stableBaseline,
+        );
+        if (trackId == null) {
+          throw StateError('MPV did not report the newly added subtitle track');
+        }
+        _recordLoadedExternalSubtitle(
+          source: source,
+          path: file.path,
+          document: document,
+          trackId: trackId,
+          option: option,
+        );
+        final actualSid = await _readNativeProperty(player, 'sid');
+        if (actualSid != trackId) {
+          final selected = await _writeNativeSid(
+            player,
+            trackId,
+            expectedPath: file.path,
+            session: session,
+            isCurrent: isCurrent,
+          );
+          if (!selected) return false;
+        } else {
+          final tracks = await _readNativeSubtitleTracks(player);
+          if (!tracks.any(
+            (track) =>
+                track.id == trackId &&
+                track.type == 'sub' &&
+                (track.externalFilename == null ||
+                    track.externalFilename == file.path),
+          )) {
+            throw StateError(
+              'MPV subtitle track does not match the added file',
+            );
+          }
+        }
+        if (!isCurrent()) {
+          await _restoreNativeSid(player, previous, session);
+          return false;
+        }
+        await _clearCollidingSecondarySubtitle(player, trackId, session);
+        final registered = _registerExternalSubtitle(option);
+        _externalTrackFiles[file.path] = registered;
+        _selectedSubtitle = registered;
+        _selectedSubtitleDocument = document;
+        _publishNativeSubtitleTrack(player, trackId, registered);
+        return true;
+      } catch (_) {
+        if (session == _subtitleSession && !isCurrent()) {
+          await _restoreNativeSid(player, previous, session);
+        } else if (session == _subtitleSession) {
+          await _restoreNativeSid(player, previous, session);
+        }
+        rethrow;
+      }
+    });
+  }
+
+  Future<bool> _selectExternalSubtitleWithPlayer(
+    SubtitleOption option, {
+    required Map<String, String> headers,
+    required int session,
+    required bool Function() isCurrent,
+  }) async {
+    final source = option.url?.trim() ?? '';
+    if (source.isEmpty) throw ArgumentError.value(source, 'option.url');
+    final document = await _subtitleDocumentFor(option, headers);
+    if (!isCurrent()) return false;
+    final file = await _writeSubtitleFile(document);
+    _sessionSubtitleFiles.add(file.path);
+    if (!isCurrent()) {
+      _sessionSubtitleFiles.remove(file.path);
+      await _deleteSubtitleFiles([file.path]);
+      return false;
+    }
+    return _serializeSubtitleWrite(() async {
+      if (!isCurrent()) {
+        _sessionSubtitleFiles.remove(file.path);
+        await _deleteSubtitleFiles([file.path]);
+        return false;
+      }
+      final previous = _player.state.track.subtitle;
+      await _player.setSubtitleTrack(
+        SubtitleTrack.uri(
+          file.path,
+          title: option.label,
+          language: option.language.isEmpty ? 'auto' : option.language,
+        ),
+      );
+      if (!isCurrent()) {
+        await _player.setSubtitleTrack(previous);
+        return false;
+      }
+      final registered = _registerExternalSubtitle(option);
+      _externalTrackFiles[file.path] = registered;
+      _externalTrackDocuments[file.path] = document;
+      _selectedSubtitleDocument = document;
+      _selectedSubtitle = registered;
+      return true;
+    });
   }
 
   /// 清空字幕错误（用户重新选择时）。
@@ -1145,22 +2307,44 @@ class PlayerController extends ChangeNotifier {
     return file;
   }
 
-  /// 清理不再使用的外挂字幕临时文件（避免临时目录持续增长）。
-  ///
-  /// [keep] 为需要保留的条目（通常是当前选择），传 null 表示全部删除（销毁时）。
-  Future<void> _pruneSubtitleFiles(SubtitleOption? keep) async {
-    final stale = _externalTrackFiles.entries
-        .where((entry) => entry.value != keep)
-        .toList();
-    for (final entry in stale) {
-      _externalTrackFiles.remove(entry.key);
+  Set<String> _invalidateSubtitleSession() {
+    _subtitleSession++;
+    _subtitleSelection++;
+    _subtitleWrites = Future<void>.value();
+    _pendingSubtitleWrites = 0;
+    _mpvSubtitleTrackCache.clear();
+    _loadedExternalSubtitles.clear();
+    _externalTrackFiles.clear();
+    _externalTrackDocuments.clear();
+    _translations.clear();
+    _externalTrackSources.clear();
+    _retiredSubtitleFiles.addAll(_sessionSubtitleFiles);
+    _sessionSubtitleFiles.clear();
+    _externalSubtitleOptions = const [];
+    _embeddedSubtitleOptions = const [];
+    _tracks = const Tracks();
+    _selectedSubtitle = null;
+    _selectedSubtitleDocument = null;
+    _secondarySubtitleId = secondarySubtitleOffId;
+    _subtitleError = null;
+    if (!_disposed) _subtitleBusy = false;
+    return Set<String>.of(_retiredSubtitleFiles);
+  }
+
+  Future<void> _deleteSubtitleFiles(Iterable<String> paths) async {
+    for (final path in paths) {
       try {
-        final file = File(entry.key);
+        final file = File(path);
         if (await file.exists()) await file.delete();
       } catch (_) {
-        // 临时文件清理失败不应影响播放（§20 资源释放是尽力而为）。
+        // Temporary-file cleanup is best effort after tracks are unloaded.
       }
     }
+  }
+
+  Future<void> _deleteRetiredSubtitleFiles(Set<String> paths) async {
+    await _deleteSubtitleFiles(paths);
+    _retiredSubtitleFiles.removeAll(paths);
   }
 
   double get progress {
@@ -1176,6 +2360,7 @@ class PlayerController extends ChangeNotifier {
       _player.stream.position.listen((value) {
         if (_disposed) return;
         // 引擎的原始上报永远照收：占位只影响显示，不影响"是否真的到位"的判定。
+        _enginePositionRevision++;
         _enginePosition = value;
         if (value > Duration.zero) _enginePositionSeen = true;
         // 重开期间引擎会先报 0：那是 stop() 的回声，不是用户的位置。
@@ -1238,7 +2423,8 @@ class PlayerController extends ChangeNotifier {
         notifyListeners();
       }),
       _player.stream.rate.listen((value) {
-        if (_disposed) return;
+        // Backends update state before enqueueing rate events. Drop stale telemetry.
+        if (_disposed || value != _player.state.rate) return;
         _rate = value;
         notifyListeners();
       }),
@@ -1267,8 +2453,19 @@ class PlayerController extends ChangeNotifier {
         _videoHeight = value;
         notifyListeners();
       }),
+      _player.stream.log.listen((entry) {
+        if (!_disposed && (entry.level == 'error' || entry.level == 'fatal')) {
+          _handleAnime4kError(entry.text);
+          _handleAudioFilterError(entry.text);
+        }
+      }),
       _player.stream.error.listen((message) {
-        if (_disposed) return;
+        if (_disposed ||
+            _handleAnime4kError(message) ||
+            _handleAudioFilterError(message)) {
+          return;
+        }
+        invalidateMediaSpecs(notify: false);
         _lastEngineError = message;
         _playbackErrorMessage = message;
         _playbackErrorRevision++;
@@ -1338,43 +2535,54 @@ class PlayerController extends ChangeNotifier {
   void _updateEmbeddedSubtitles(List<SubtitleTrack> tracks) {
     if (_disposed) return;
     final options = embeddedSubtitleOptions(
-      tracks.map(
-        (track) => (
-          id: track.id,
-          title: track.title ?? '',
-          language: track.language ?? '',
-          isDefault: track.isDefault ?? false,
-        ),
-      ),
+      tracks
+          .where((track) => !_isExternalSubtitleTrack(track))
+          .map(
+            (track) => (
+              id: track.id,
+              title: track.title ?? '',
+              language: track.language ?? '',
+              isDefault: track.isDefault ?? false,
+            ),
+          ),
     );
-    if (listEquals(options, _embeddedSubtitleOptions)) return;
+    if (options.length == _embeddedSubtitleOptions.length &&
+        Iterable<int>.generate(options.length).every(
+          (index) =>
+              _sameSubtitle(options[index], _embeddedSubtitleOptions[index]),
+        )) {
+      return;
+    }
     _embeddedSubtitleOptions = options;
     notifyListeners();
   }
 
   /// 播放器当前字幕轨 → 菜单选中态。
-  ///
-  /// 外挂字幕由本控制器自己发起（`uri/data` 形态），不能被引擎回写覆盖，
-  /// 否则 `sub-add` 后 `state.track` 的 `id` 是临时文件路径，菜单会显示成内嵌轨。
-  /// 同时把外部字幕轨同步到菜单候选里：mpv 加载完外挂字幕后会把它列入轨道表。
   void _syncSelectedSubtitle(SubtitleTrack track) {
     if (_disposed) return;
-    if (track.uri || track.data) {
-      // 外挂字幕由本控制器落盘后交给引擎，id 即我们生成的临时文件路径。
+    if (_isExternalSubtitleTrack(track)) {
       final external = _externalTrackFiles[track.id];
-      if (external != null) {
-        if (_selectedSubtitle != external) {
-          _selectedSubtitle = external;
-          notifyListeners();
-        }
+      final source = _externalTrackSources[track.id];
+      final loaded = source == null ? null : _loadedExternalSubtitles[source];
+      final document = loaded?.document ?? _externalTrackDocuments[track.id];
+      final mapped =
+          external ??
+          (loaded == null ? null : _externalTrackFiles[loaded.path]);
+      if (mapped != null) {
+        final changed =
+            !_sameSubtitle(_selectedSubtitle, mapped) ||
+            _selectedSubtitleDocument != document;
+        _selectedSubtitle = mapped;
+        _selectedSubtitleDocument = document;
+        if (changed) notifyListeners();
       }
       return;
     }
     if (!isRealSubtitleTrackId(track.id)) {
-      // `no`：关闭；`auto`：未显式选择。
       final next = track.id.trim() == 'no' ? SubtitleOption.off : null;
-      if (_selectedSubtitle != next) {
+      if (!_sameSubtitle(_selectedSubtitle, next)) {
         _selectedSubtitle = next;
+        _selectedSubtitleDocument = null;
         notifyListeners();
       }
       return;
@@ -1384,8 +2592,9 @@ class PlayerController extends ChangeNotifier {
       orElse: () => SubtitleOption.off,
     );
     final next = matched.id == SubtitleOption.offId ? null : matched;
-    if (_selectedSubtitle != next) {
+    if (!_sameSubtitle(_selectedSubtitle, next)) {
       _selectedSubtitle = next;
+      _selectedSubtitleDocument = null;
       notifyListeners();
     }
   }
@@ -1401,6 +2610,7 @@ class PlayerController extends ChangeNotifier {
     Duration timeout = playerLoadTimeout,
     Duration firstFrameTimeout = const Duration(seconds: 5),
     bool awaitFirstFrame = true,
+    bool play = true,
     PlaybackDiagnosticsBuilder? diagnosticsBuilder,
     String? siteKey,
     String? flag,
@@ -1418,6 +2628,9 @@ class PlayerController extends ChangeNotifier {
     if (isCurrent != null && !isCurrent()) {
       return _failure(url, 'Playback superseded', Stopwatch()..start());
     }
+    final retiredSubtitleFiles = _invalidateSubtitleSession();
+    invalidateMediaSpecs(notify: false);
+    final mediaSpecsGeneration = _mediaSpecsGeneration;
     _loading = true;
     // 换媒体就是换会话基线：上一集的字节增量不能算到这一集头上。
     resetNetworkRate();
@@ -1454,6 +2667,7 @@ class PlayerController extends ChangeNotifier {
     Duration? firstFrame;
     Duration? startLandingPosition;
     var openIssued = false;
+    var nativeOpenCompleted = false;
     String? loadError;
 
     void completeLoad() {
@@ -1492,6 +2706,9 @@ class PlayerController extends ChangeNotifier {
     final cancellation = isCurrent == null ? null : Completer<void>();
     _liveOpenCancellation = cancellation;
     try {
+      if (_disposed || (isCurrent != null && !isCurrent())) {
+        return _failure(url, 'Playback superseded', stopwatch);
+      }
       if (_volumeOverridden) {
         final restoration = _restoreVolumeForOpen();
         if (cancellation == null) {
@@ -1550,6 +2767,7 @@ class PlayerController extends ChangeNotifier {
               httpHeaders: Map<String, String>.unmodifiable(headers),
               start: startAt,
             ),
+            play: play,
           )
           .whenComplete(() => _nativeOpenPending = false);
       if (isCurrent == null) {
@@ -1557,6 +2775,7 @@ class PlayerController extends ChangeNotifier {
       } else {
         await _awaitLiveOpen(nativeOpen, timeout, cancellation!);
       }
+      nativeOpenCompleted = true;
       if (isCurrent != null && !isCurrent()) {
         return _failure(url, 'Playback superseded', stopwatch);
       }
@@ -1571,7 +2790,8 @@ class PlayerController extends ChangeNotifier {
             )
           : await _awaitLiveOpen(loadCompleter.future, timeout, cancellation);
 
-      if (awaitFirstFrame &&
+      if (play &&
+          awaitFirstFrame &&
           firstFrame == null &&
           (mdk == null || mdk.hasVideo)) {
         final deadline = stopwatch.elapsed + firstFrameTimeout;
@@ -1598,6 +2818,12 @@ class PlayerController extends ChangeNotifier {
       if (!_disposed && (isCurrent == null || isCurrent())) {
         _lastOutcome = outcome;
         _loading = false;
+        if (mediaSpecsGeneration == _mediaSpecsGeneration) {
+          // Engines reset PlayerState on open. Read that current snapshot in
+          // currentMediaSpecs: media-kit omits audioParams reset events and
+          // queued stream callbacks may still contain the previous media.
+          _mediaSpecsReady = true;
+        }
         _retryCount = 0;
         _finishDiagnostics(
           succeeded: true,
@@ -1635,6 +2861,9 @@ class PlayerController extends ChangeNotifier {
       }
       for (final subscription in localSubscriptions) {
         await subscription.cancel();
+      }
+      if (nativeOpenCompleted) {
+        await _deleteRetiredSubtitleFiles(retiredSubtitleFiles);
       }
     }
   }
@@ -1742,6 +2971,7 @@ class PlayerController extends ChangeNotifier {
     String? episodeName,
     bool Function()? isCurrent,
     Duration? startAt,
+    bool play = true,
     PlaybackOpenPolicy? policy,
   }) async {
     if (policy != null) {
@@ -1765,6 +2995,7 @@ class PlayerController extends ChangeNotifier {
       diagnosticsBuilder: builder,
       isCurrent: isCurrent,
       startAt: startAt,
+      play: play,
     );
     if (_disposed || (isCurrent != null && !isCurrent()) || outcome.succeeded) {
       if (outcome.succeeded) _lastFailureClass = null;
@@ -1794,6 +3025,7 @@ class PlayerController extends ChangeNotifier {
         diagnosticsBuilder: builder,
         isCurrent: isCurrent,
         startAt: startAt,
+        play: play,
       );
       if (outcome.succeeded) {
         _lastFailureClass = null;
@@ -2006,8 +3238,62 @@ class PlayerController extends ChangeNotifier {
     return setVolume(_muted || _volume <= 0 ? _volumeBeforeMute : 0);
   }
 
-  Future<void> setRate(double value) => _player.setRate(value.clamp(0.25, 4.0));
-  Future<void> stop() => _player.stop();
+  Future<void> setRate(double value) {
+    if (_disposed) return Future<void>.value();
+    _preferredRate = value.clamp(0.25, 4.0);
+    return _applyRate();
+  }
+
+  Future<void> beginTemporaryRate(double value) {
+    if (_disposed) return Future<void>.value();
+    _temporaryRate = value.clamp(0.25, 4.0);
+    return _applyRate();
+  }
+
+  Future<void> endTemporaryRate() {
+    if (_disposed || _temporaryRate == null) return Future<void>.value();
+    _temporaryRate = null;
+    return restoreRate();
+  }
+
+  /// Reapply current intent after open; never restore an old rate snapshot.
+  Future<void> restoreRate() => _applyRate(retry: true);
+
+  Future<void> _applyRate({bool retry = false}) {
+    final revision = ++_rateRevision;
+    final operation = _rateWrites.then((_) async {
+      for (var attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+        if (_disposed || revision != _rateRevision) return;
+        final desired = _desiredRate;
+        try {
+          await _player.setRate(desired);
+          if (!_disposed && revision == _rateRevision) {
+            _rate = desired;
+            notifyListeners();
+          }
+          return;
+        } catch (_) {
+          if (_disposed || revision != _rateRevision) return;
+          if (!retry || attempt == 1) rethrow;
+        }
+      }
+    });
+    // A rejected write must not poison later intent changes.
+    _rateWrites = operation.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return operation;
+  }
+
+  Future<void> stop() async {
+    if (_disposed) return;
+    final retired = _invalidateSubtitleSession();
+    await _waitForSubtitleWrites();
+    await _player.stop();
+    await _deleteRetiredSubtitleFiles(retired);
+    if (!_disposed) notifyListeners();
+  }
 
   Future<void> cancelPendingOpen() async {
     final cancellation = _liveOpenCancellation;
@@ -2017,7 +3303,15 @@ class PlayerController extends ChangeNotifier {
     _nativeOpenTimer?.cancel();
     _nativeOpenTimer = null;
     cancelPendingRetries();
+    if (_disposed) {
+      await _player.stop();
+      return;
+    }
+    final retired = _invalidateSubtitleSession();
+    await _waitForSubtitleWrites();
     await _player.stop();
+    await _deleteRetiredSubtitleFiles(retired);
+    if (!_disposed) notifyListeners();
   }
 
   /// 取消挂起的重试定时器，避免页面销毁后继续操作引擎。
@@ -2026,10 +3320,20 @@ class PlayerController extends ChangeNotifier {
     _retryTimer = null;
   }
 
+  Future<void> _disposePlayerAndSubtitleFiles(Set<String> files) async {
+    try {
+      await _waitForSubtitleWrites();
+      await _player.dispose();
+    } finally {
+      await _deleteRetiredSubtitleFiles(files);
+    }
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    final subtitleFiles = _invalidateSubtitleSession();
     if (_liveOpenCancellation case final cancellation?) {
       if (!cancellation.isCompleted) cancellation.complete();
     }
@@ -2043,18 +3347,17 @@ class PlayerController extends ChangeNotifier {
     for (final subscription in _subscriptions) {
       subscription.cancel();
     }
-    // 清理外挂字幕临时文件（§20 资源释放）。
-    _pruneSubtitleFiles(null);
     final capture = _transitionCapture;
     if (capture == null) {
-      unawaited(_player.dispose());
+      unawaited(_disposePlayerAndSubtitleFiles(subtitleFiles));
     } else {
       // Keep the native handle alive until the screenshot isolate releases it.
       // Normal open/stop can proceed without waiting for the snapshot.
       unawaited(
         capture.then<void>(
-          (_) => _player.dispose(),
-          onError: (Object _, StackTrace _) => _player.dispose(),
+          (_) => _disposePlayerAndSubtitleFiles(subtitleFiles),
+          onError: (Object _, StackTrace _) =>
+              _disposePlayerAndSubtitleFiles(subtitleFiles),
         ),
       );
     }

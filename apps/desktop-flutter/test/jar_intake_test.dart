@@ -2,9 +2,12 @@
 /// docs/reference/win-box-borrowings.md §12.6.4 验收口径）。
 ///
 /// 覆盖点：
-/// - 含 `classes.dex`、**无原生库** → `translatableDex`，可落盘并在导入期预转译；
+/// - 含 `classes.dex`、**无 ABI 原生库** → `translatableDex`，可落盘并在导入期预转译；
 /// - 含 `classes.dex` **且**含 `lib/**.so` → `nativeLibrary`（原生库拒绝优先于 dex），
 ///   拒绝且**不落盘**（验收① ②）；
+/// - `assets/**.so` **不**构成拒绝理由（加固壳 FishGuard 形态）：安卓只从 `lib/<abi>/`
+///   加载 ABI 原生库，壳自己的 .so 放 assets 里，dex 照样可转译（2026-12 口径收窄）；
+/// - 只有 `assets/**.so` 而**没有** dex → 仍 `nativeLibrary`（没有可转译的东西）；
 /// - 桌面 jar（无 dex、无 .so、入口类存在）→ 落盘 `index.jar`，站点转为可用（验收③）；
 /// - 损坏 / 非 zip → 明确失败且不覆盖既有文件（验收④）；
 /// - 移除后回到「缺少桌面 JVM 站源」（验收⑤）；
@@ -44,42 +47,98 @@ void main() {
   });
 
   test('generated shell migration authorizes disk and effective launch only with evidence', () async {
-    final target=p.join(cspRoot,'csp_Shell');await Directory(target).create(recursive:true);
-    File(p.join(target,'index.jar')).writeAsBytesSync([1]);
-    JarIntake.ensureLaunchManifest(targetDir:target,siteKey:'csp_Shell');
-    final manifest=File(p.join(target,'manifest.json'));final original=manifest.readAsStringSync();
-    File(p.join(target,'payload.jar')).writeAsBytesSync([1]);
-    File(p.join(target,'probe.json')).writeAsStringSync(jsonEncode({'installed':true,'outcome':'unpacked','shellPayload':{'sha256':'fixture'}}));
-    JarIntake.ensureLaunchManifest(targetDir:target,siteKey:'csp_Shell',log:log);
-    expect(log.export(),contains('generated-shell'));
-    final migrated=manifest.readAsStringSync();expect(migrated,isNot(original));
-    final data=jsonDecode(migrated) as Map;
-    expect((data['permissions'] as Map)['localProxy'],true);expect(data['capabilities'],contains('proxy'));
-    final site=Site(key:'csp_Shell',name:'Shell',type:SiteType.spider,api:'csp_Shell');
-    final local=SpiderRouter.cspLocalSpider(site:site,entryPath:p.join(target,'index.jar'),binding:CspJvmBinding(root:cspRoot));
-    expect(local.manifest.permissions.localProxy,true);expect(local.manifest.capabilities.values,contains('proxy'));
-    expect(local.manifest.limits.memoryMiB,512);
-    JarIntake.ensureLaunchManifest(targetDir:target,siteKey:'csp_Shell');expect(manifest.readAsStringSync(),migrated);
-    final manual=p.join(cspRoot,'csp_Manual');await Directory(manual).create(recursive:true);
-    File(p.join(manual,'index.jar')).writeAsBytesSync([1]);File(p.join(manual,'payload.jar')).writeAsBytesSync([1]);
-    File(p.join(manual,'manifest.json')).writeAsStringSync(original);
-    JarIntake.ensureLaunchManifest(targetDir:manual,siteKey:'csp_Manual');
-    expect(File(p.join(manual,'manifest.json')).readAsStringSync(),original);
+    final target = p.join(cspRoot, 'csp_Shell');
+    await Directory(target).create(recursive: true);
+    File(p.join(target, 'index.jar')).writeAsBytesSync([1]);
+    JarIntake.ensureLaunchManifest(targetDir: target, siteKey: 'csp_Shell');
+    final manifest = File(p.join(target, 'manifest.json'));
+    final legacy = jsonDecode(manifest.readAsStringSync()) as Map;
+    legacy['capabilities'] = ['home', 'category', 'detail', 'search', 'play'];
+    manifest.writeAsStringSync(jsonEncode(legacy));
+    final original = manifest.readAsStringSync();
+    File(p.join(target, 'payload.jar')).writeAsBytesSync([1]);
+    File(p.join(target, 'probe.json')).writeAsStringSync(
+      jsonEncode({
+        'installed': true,
+        'outcome': 'unpacked',
+        'shellPayload': {'sha256': 'fixture'},
+      }),
+    );
+    JarIntake.ensureLaunchManifest(
+      targetDir: target,
+      siteKey: 'csp_Shell',
+      log: log,
+    );
+    expect(log.export(), contains('generated-shell'));
+    final migrated = manifest.readAsStringSync();
+    expect(migrated, isNot(original));
+    final data = jsonDecode(migrated) as Map;
+    expect((data['permissions'] as Map)['localProxy'], true);
+    expect(data['capabilities'], contains('proxy'));
+    final site = Site(
+      key: 'csp_Shell',
+      name: 'Shell',
+      type: SiteType.spider,
+      api: 'csp_Shell',
+    );
+    final local = SpiderRouter.cspLocalSpider(
+      site: site,
+      entryPath: p.join(target, 'index.jar'),
+      binding: CspJvmBinding(root: cspRoot),
+    );
+    expect(local.manifest.permissions.localProxy, true);
+    expect(local.manifest.capabilities.values, contains('proxy'));
+    expect(local.manifest.limits.memoryMiB, 512);
+    JarIntake.ensureLaunchManifest(targetDir: target, siteKey: 'csp_Shell');
+    expect(manifest.readAsStringSync(), migrated);
+    final manual = p.join(cspRoot, 'csp_Manual');
+    await Directory(manual).create(recursive: true);
+    File(p.join(manual, 'index.jar')).writeAsBytesSync([1]);
+    File(p.join(manual, 'payload.jar')).writeAsBytesSync([1]);
+    File(p.join(manual, 'manifest.json')).writeAsStringSync(original);
+    JarIntake.ensureLaunchManifest(targetDir: manual, siteKey: 'csp_Manual');
+    expect(File(p.join(manual, 'manifest.json')).readAsStringSync(), original);
   });
 
-  test('old missing capabilities retains five methods, explicit empty stays empty', () async {
-    final target=p.join(cspRoot,'csp_LegacyCaps');await Directory(target).create(recursive:true);
-    File(p.join(target,'index.jar')).writeAsBytesSync([1]);
-    final file=File(p.join(target,'manifest.json'));
-    final base=<String,Object?>{'abi':'webhtv-ipc-v1','key':'csp_LegacyCaps','runtime':'jvm','entry':'index.jar','permissions':{'localProxy':false}};
-    file.writeAsStringSync(jsonEncode(base));
-    final site=Site(key:'csp_LegacyCaps',name:'old',type:3,api:'csp_LegacyCaps');
-    LocalSpider load()=>SpiderRouter.cspLocalSpider(site:site,entryPath:p.join(target,'index.jar'),binding:CspJvmBinding(root:cspRoot));
-    expect(load().manifest.capabilities.values,{'home','category','detail','search','play'});
-    expect(load().manifest.permissions.localProxy,false);
-    file.writeAsStringSync(jsonEncode({...base,'capabilities':<String>[]}));
-    expect(load().manifest.capabilities.values,isEmpty);expect(load().manifest.permissions.localProxy,false);
-  });
+  test(
+    'old missing capabilities retains five methods, explicit empty stays empty',
+    () async {
+      final target = p.join(cspRoot, 'csp_LegacyCaps');
+      await Directory(target).create(recursive: true);
+      File(p.join(target, 'index.jar')).writeAsBytesSync([1]);
+      final file = File(p.join(target, 'manifest.json'));
+      final base = <String, Object?>{
+        'abi': 'webhtv-ipc-v1',
+        'key': 'csp_LegacyCaps',
+        'runtime': 'jvm',
+        'entry': 'index.jar',
+        'permissions': {'localProxy': false},
+      };
+      file.writeAsStringSync(jsonEncode(base));
+      final site = Site(
+        key: 'csp_LegacyCaps',
+        name: 'old',
+        type: 3,
+        api: 'csp_LegacyCaps',
+      );
+      LocalSpider load() => SpiderRouter.cspLocalSpider(
+        site: site,
+        entryPath: p.join(target, 'index.jar'),
+        binding: CspJvmBinding(root: cspRoot),
+      );
+      expect(load().manifest.capabilities.values, {
+        'home',
+        'category',
+        'detail',
+        'search',
+        'play',
+      });
+      expect(load().manifest.permissions.localProxy, false);
+      file.writeAsStringSync(jsonEncode({...base, 'capabilities': <String>[]}));
+      expect(load().manifest.capabilities.values, isEmpty);
+      expect(load().manifest.permissions.localProxy, false);
+    },
+  );
 
   group('静态检测：结论分级', () {
     test('含 classes.dex 且无原生库的 jar 判为 translatableDex，可安装', () async {
@@ -122,6 +181,8 @@ void main() {
       expect(inspection.dexEntries, isNotEmpty);
       expect(inspection.nativeEntries, contains('lib/arm64-v8a/libx.so'));
       expect(inspection.summary, contains('原生库'));
+      // 文案必须点名实际条目：用户手里有没有 .so，只能靠这一句对上号。
+      expect(inspection.summary, contains('lib/arm64-v8a/libx.so'));
     });
 
     test('桌面 jar（无 dex、无原生库）判为 desktopReady，并识别入口类', () async {
@@ -131,8 +192,10 @@ void main() {
         'fixture/Fixtures.class': const [0x01, 0x02],
       });
 
-      final inspection =
-          JarIntake.inspectPath(jar.path, expectedClass: 'FixtureSpider');
+      final inspection = JarIntake.inspectPath(
+        jar.path,
+        expectedClass: 'FixtureSpider',
+      );
       expect(inspection.verdict, JarVerdict.desktopReady);
       expect(inspection.installable, isTrue);
       expect(inspection.entryClassFound, isTrue);
@@ -151,7 +214,7 @@ void main() {
       expect(inspection.summary, contains('ClassNotFound'));
     });
 
-    test('含原生库（.so）判为 nativeLibrary，且不可安装', () async {
+    test('含 lib/ 下的 ABI 原生库判为 nativeLibrary，且不可安装', () async {
       final jar = File(p.join(tempRoot.path, 'native.jar'));
       await _writeZip(jar, {
         'lib/arm64-v8a/libspider.so': const [0x7f, 0x45, 0x4c, 0x46],
@@ -164,28 +227,93 @@ void main() {
       expect(inspection.nativeEntries, contains('lib/arm64-v8a/libspider.so'));
     });
 
-    test('解包产物（payload 含 assets/*.so）判为 translatableDex，note 点名 native 依赖', () async {
-      final jar = File(p.join(tempRoot.path, 'payload.jar'));
+    test(
+      '解包产物（payload 含 assets/*.so）判为 translatableDex，note 点名 native 依赖',
+      () async {
+        final jar = File(p.join(tempRoot.path, 'payload.jar'));
+        await _writeZip(jar, {
+          'classes.dex': const [0x64, 0x65, 0x78],
+          'assets/libwex.so': const [0x7f, 0x45, 0x4c, 0x46],
+        });
+        // 旧口径：壳 jar 只要出现任何 .so 就判 nativeLibrary，所以这里原本断言
+        // nativeLibrary。新口径（2026-12 收窄）只拒绝 lib/**.so：assets 下的壳 .so
+        // 安卓不会当 ABI 原生库加载，同一份内容按**壳 jar** 口径现在应当可转译。
+        final shell = JarIntake.inspectPath(jar.path);
+        expect(shell.verdict, JarVerdict.translatableDex);
+        expect(shell.installable, isTrue);
+        expect(shell.unpackedPayload, isFalse, reason: '它不是解包产物');
+        expect(shell.summary, contains('assets/libwex.so'));
+        final payload = JarIntake.inspectUnpackedPayload(
+          jar.path,
+          expectedClass: 'Demo',
+        );
+        expect(payload.verdict, JarVerdict.translatableDex);
+        expect(payload.installable, isTrue);
+        expect(payload.unpackedPayload, isTrue);
+        expect(payload.note, contains('解包产物'));
+        expect(payload.note, contains('UnsatisfiedLinkError'));
+        expect(payload.note, contains('不静默降级'));
+        expect(payload.summary, contains('解包产物'));
+      },
+    );
+
+    test('加固壳形态（dex + 仅 assets/*.so）判为 translatableDex，文案点名 assets 条目并声明 native 会失败', () async {
+      // 真实样本：6800.kstore.vip 的 FishGuard 壳包 = classes.dex + assets/FishGuard-v7.so
+      // + assets/FishGuard-v8.so，没有 assets/*.guard、dex 里也没有 DexNative 标记。
+      final jar = File(p.join(tempRoot.path, 'fishguard.jar'));
       await _writeZip(jar, {
-        'classes.dex': const [0x64, 0x65, 0x78],
-        'assets/libwex.so': const [0x7f, 0x45, 0x4c, 0x46],
+        'classes.dex': const [0x64, 0x65, 0x78, 0x0a, 0x30, 0x33, 0x35],
+        'assets/FishGuard-v7.so': const [0x7f, 0x45, 0x4c, 0x46],
+        'assets/FishGuard-v8.so': const [0x7f, 0x45, 0x4c, 0x46],
+        'assets/FishGuard.md5': const [0x61],
       });
-      // 同一份内容按**壳 jar** 口径仍然拒绝（.so 是外壳依赖）。
-      expect(
-        JarIntake.inspectPath(jar.path).verdict,
-        JarVerdict.nativeLibrary,
-      );
-      final payload = JarIntake.inspectUnpackedPayload(
-        jar.path,
-        expectedClass: 'Demo',
-      );
-      expect(payload.verdict, JarVerdict.translatableDex);
-      expect(payload.installable, isTrue);
-      expect(payload.unpackedPayload, isTrue);
-      expect(payload.note, contains('解包产物'));
-      expect(payload.note, contains('UnsatisfiedLinkError'));
-      expect(payload.note, contains('不静默降级'));
-      expect(payload.summary, contains('解包产物'));
+
+      final inspection = JarIntake.inspectPath(jar.path, expectedClass: 'Demo');
+      expect(inspection.verdict, JarVerdict.translatableDex);
+      expect(inspection.installable, isTrue);
+      expect(inspection.dexEntries, contains('classes.dex'));
+      expect(inspection.nativeEntries, [
+        'assets/FishGuard-v7.so',
+        'assets/FishGuard-v8.so',
+      ]);
+      // 文案必须点名实际条目，并说清 native 会如实失败（不是「已完整支持」）。
+      expect(inspection.summary, contains('assets/FishGuard-v7.so'));
+      expect(inspection.summary, contains('assets/FishGuard-v8.so'));
+      expect(inspection.summary, contains('UnsatisfiedLinkError'));
+      expect(inspection.note, contains('assets/FishGuard-v7.so'));
+    });
+
+    test(
+      'dex + assets/*.so + lib/*.so 混合时仍判 nativeLibrary（lib/** 才是 ABI 原生库）',
+      () async {
+        final jar = File(p.join(tempRoot.path, 'mixed-native.jar'));
+        await _writeZip(jar, {
+          'classes.dex': const [0x64, 0x65, 0x78],
+          'assets/FishGuard-v7.so': const [0x7f, 0x45, 0x4c, 0x46],
+          'lib/arm64-v8a/libspider.so': const [0x7f, 0x45, 0x4c, 0x46],
+        });
+
+        final inspection = JarIntake.inspectPath(
+          jar.path,
+          expectedClass: 'Demo',
+        );
+        expect(inspection.verdict, JarVerdict.nativeLibrary);
+        expect(inspection.installable, isFalse);
+        expect(inspection.summary, contains('lib/arm64-v8a/libspider.so'));
+      },
+    );
+
+    test('仅 assets/*.so 没有 dex 仍判 nativeLibrary（没有可转译的东西）', () async {
+      final jar = File(p.join(tempRoot.path, 'assets-only-native.jar'));
+      await _writeZip(jar, {
+        'assets/FishGuard-v7.so': const [0x7f, 0x45, 0x4c, 0x46],
+        'fixture/Demo.class': const [0xca, 0xfe],
+      });
+
+      final inspection = JarIntake.inspectPath(jar.path, expectedClass: 'Demo');
+      expect(inspection.verdict, JarVerdict.nativeLibrary);
+      expect(inspection.installable, isFalse);
+      expect(inspection.summary, contains('assets/FishGuard-v7.so'));
     });
 
     test('没有任何 class 条目时判为 missingEntryClass', () async {
@@ -202,7 +330,10 @@ void main() {
     test('.java 源码入口判为 sourceReady（不由 csp 绑定承接）', () async {
       final file = File(p.join(tempRoot.path, 'Demo.java'))
         ..writeAsStringSync('class Demo {}');
-      final inspection = JarIntake.inspectPath(file.path, expectedClass: 'Demo');
+      final inspection = JarIntake.inspectPath(
+        file.path,
+        expectedClass: 'Demo',
+      );
       expect(inspection.verdict, JarVerdict.sourceReady);
       expect(inspection.installable, isFalse);
     });
@@ -253,11 +384,7 @@ void main() {
 
       expect(result.ok, isFalse);
       expect(result.error, contains('原生库'));
-      expect(
-        Directory(target).existsSync(),
-        isFalse,
-        reason: '被拒绝的入口不得留下任何文件',
-      );
+      expect(Directory(target).existsSync(), isFalse, reason: '被拒绝的入口不得留下任何文件');
     });
 
     test('损坏文件被拒绝，且不覆盖已导入的桌面 jar（验收④）', () async {
@@ -297,7 +424,12 @@ void main() {
         'fixture/Demo.class': const [0xca, 0xfe],
       });
       final binding = CspJvmBinding(root: cspRoot);
-      final site = Site(key: 'csp_Demo', name: 'Demo', type: 3, api: 'csp_Demo');
+      final site = Site(
+        key: 'csp_Demo',
+        name: 'Demo',
+        type: 3,
+        api: 'csp_Demo',
+      );
       final router = SpiderRouter(
         client: HttpApiClient(),
         globalHeaders: const [],
@@ -320,7 +452,10 @@ void main() {
         log: log,
       );
       expect(result.ok, isTrue);
-      expect(File(p.join(result.targetPath!, 'index.jar')).existsSync(), isTrue);
+      expect(
+        File(p.join(result.targetPath!, 'index.jar')).existsSync(),
+        isTrue,
+      );
       expect(binding.entryFor('csp_Demo'), isNotNull);
       expect(
         CspJvmBinding.isAndroidJar(binding.entryFor('csp_Demo')!),
@@ -329,7 +464,10 @@ void main() {
       );
 
       expect(
-        await JarIntake.remove(targetDir: binding.directoryFor('csp_Demo'), log: log),
+        await JarIntake.remove(
+          targetDir: binding.directoryFor('csp_Demo'),
+          log: log,
+        ),
         isTrue,
       );
       final after = router.classifySite(site);
@@ -420,45 +558,46 @@ void main() {
       expect(File(p.join(target, 'manifest.json')).existsSync(), isFalse);
     });
 
-    test('解包产物可导入：intake.json 记 unpackedPayload、manifest 记 config.className', () async {
-      final payload = File(p.join(tempRoot.path, 'payload-import.jar'));
-      await _writeZip(payload, {
-        'classes.dex': const [0x64, 0x65, 0x78],
-        'assets/libwex.so': const [0x7f, 0x45, 0x4c, 0x46],
-        'com/github/catvod/spider/Demo.class': const [0xca, 0xfe],
-      });
-      final target = p.join(cspRoot, 'csp_Demo');
-      final result = await JarIntake.install(
-        sourcePath: payload.path,
-        targetDir: target,
-        siteKey: 'csp_Demo',
-        className: 'com.github.catvod.spider.Demo',
-        log: log,
-        unpackedPayload: true,
-      );
+    test(
+      '解包产物可导入：intake.json 记 unpackedPayload、manifest 记 config.className',
+      () async {
+        final payload = File(p.join(tempRoot.path, 'payload-import.jar'));
+        await _writeZip(payload, {
+          'classes.dex': const [0x64, 0x65, 0x78],
+          'assets/libwex.so': const [0x7f, 0x45, 0x4c, 0x46],
+          'com/github/catvod/spider/Demo.class': const [0xca, 0xfe],
+        });
+        final target = p.join(cspRoot, 'csp_Demo');
+        final result = await JarIntake.install(
+          sourcePath: payload.path,
+          targetDir: target,
+          siteKey: 'csp_Demo',
+          className: 'com.github.catvod.spider.Demo',
+          log: log,
+          unpackedPayload: true,
+        );
 
-      expect(result.ok, isTrue);
-      expect(result.inspection!.verdict, JarVerdict.translatableDex);
-      final intake = JarIntake.intakeRecord(target);
-      expect(intake?['unpackedPayload'], isTrue);
-      expect(intake?['className'], 'com.github.catvod.spider.Demo');
-      final manifest =
-          jsonDecode(
-                File(p.join(target, 'manifest.json')).readAsStringSync(),
-              )
-              as Map<String, Object?>;
-      expect(
-        (manifest['config'] as Map<String, Object?>)['className'],
-        'com.github.catvod.spider.Demo',
-      );
-    });
+        expect(result.ok, isTrue);
+        expect(result.inspection!.verdict, JarVerdict.translatableDex);
+        final intake = JarIntake.intakeRecord(target);
+        expect(intake?['unpackedPayload'], isTrue);
+        expect(intake?['className'], 'com.github.catvod.spider.Demo');
+        final manifest = jsonDecode(
+          File(p.join(target, 'manifest.json')).readAsStringSync(),
+        ) as Map<String, Object?>;
+        expect(
+          (manifest['config'] as Map<String, Object?>)['className'],
+          'com.github.catvod.spider.Demo',
+        );
+      },
+    );
 
     test('类目录入口导入为 classes/ 目录，entryFor 能定位', () async {
       final source = Directory(p.join(tempRoot.path, 'classes-src'))
         ..createSync(recursive: true);
       Directory(p.join(source.path, 'fixture')).createSync(recursive: true);
       File(p.join(source.path, 'fixture', 'Demo.class'))
-        .writeAsBytesSync(const [0xca, 0xfe]);
+          .writeAsBytesSync(const [0xca, 0xfe]);
       final target = p.join(cspRoot, 'csp_Demo');
 
       final result = await JarIntake.install(
@@ -494,7 +633,10 @@ void main() {
 
     test('remove 对不存在的目录返回 false 而不抛异常', () async {
       expect(
-        await JarIntake.remove(targetDir: p.join(cspRoot, 'csp_None'), log: log),
+        await JarIntake.remove(
+          targetDir: p.join(cspRoot, 'csp_None'),
+          log: log,
+        ),
         isFalse,
       );
     });
@@ -520,17 +662,18 @@ void main() {
         targetDir: target,
         siteKey: 'csp_Demo',
         log: log,
-        translateDex: ({required String siteDir, required String archive}) async {
-          seenSiteDir = siteDir;
-          seenArchive = archive;
-          return {
-            'ok': true,
-            'bundle': 'dex-bundle',
-            'classCount': 1227,
-            'cached': false,
-            'sourceSha256': 'a' * 64,
-          };
-        },
+        translateDex:
+            ({required String siteDir, required String archive}) async {
+              seenSiteDir = siteDir;
+              seenArchive = archive;
+              return {
+                'ok': true,
+                'bundle': 'dex-bundle',
+                'classCount': 1227,
+                'cached': false,
+                'sourceSha256': 'a' * 64,
+              };
+            },
       );
 
       expect(result.ok, isTrue, reason: result.error ?? '');
@@ -555,9 +698,10 @@ void main() {
         targetDir: target,
         siteKey: 'csp_Demo',
         log: log,
-        translateDex: ({required String siteDir, required String archive}) async {
-          return {'ok': false, 'stage': 'dex-转译', 'message': 'boom'};
-        },
+        translateDex:
+            ({required String siteDir, required String archive}) async {
+              return {'ok': false, 'stage': 'dex-转译', 'message': 'boom'};
+            },
       );
 
       expect(result.ok, isTrue, reason: '落盘成功就不算导入失败');
@@ -580,9 +724,10 @@ void main() {
         targetDir: target,
         siteKey: 'csp_Demo',
         log: log,
-        translateDex: ({required String siteDir, required String archive}) async {
-          throw Exception('jvm 不可用');
-        },
+        translateDex:
+            ({required String siteDir, required String archive}) async {
+              throw Exception('jvm 不可用');
+            },
       );
 
       expect(result.ok, isTrue);
@@ -605,7 +750,10 @@ void main() {
       expect(result.ok, isTrue, reason: result.error ?? '');
       expect(result.dexTranslation, isNull);
       expect(File(p.join(target, 'index.jar')).existsSync(), isTrue);
-      expect(JarIntake.intakeRecord(target)!.containsKey('dexTranslation'), isFalse);
+      expect(
+        JarIntake.intakeRecord(target)!.containsKey('dexTranslation'),
+        isFalse,
+      );
     });
   });
 }

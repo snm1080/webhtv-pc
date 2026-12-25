@@ -10,6 +10,7 @@ import '../core/detail_recommendation.dart';
 import '../core/external_meta.dart';
 import '../core/meta_source.dart';
 import '../core/tmdb_identity.dart';
+import '../core/tmdb_title.dart';
 import 'app_paths.dart';
 import 'tmdb_service.dart';
 
@@ -115,7 +116,7 @@ class DoubanRecommendationService {
     List<_Candidate> ranked = [];
     while (loadedSeeds < seedLimit) {
       final seed = seeds[loadedSeeds];
-      final suggestions = _subjects(
+      var suggestions = _subjects(
         await _request(
           Uri.https('movie.douban.com', '/j/subject_suggest', {
             'q': seed.title.trim(),
@@ -123,6 +124,37 @@ class DoubanRecommendationService {
           outcome: outcome,
         ),
       );
+      var matched = wantsFallback
+          ? const <_Subject>[]
+          : _matches(seed, suggestions);
+      if (!_closed &&
+          (suggestions.isEmpty || (!wantsFallback && matched.isEmpty))) {
+        final split = _splitYear(seed.title, expectedYear: _year(seed.year));
+        if (split != null) {
+          final retried = _subjects(
+            await _request(
+              Uri.https('movie.douban.com', '/j/subject_suggest', {
+                'q': split.query,
+              }),
+              outcome: outcome,
+            ),
+          );
+          if (suggestions.isEmpty && retried.isNotEmpty) {
+            suggestions = retried;
+          }
+          if (!wantsFallback && retried.isNotEmpty) {
+            final splitSeed = RecommendationSeed(
+              title: split.query,
+              year: '${split.year}',
+              tmdbId: seed.tmdbId,
+              mediaType: seed.mediaType,
+              isAudio: seed.isAudio,
+              isShortDrama: seed.isShortDrama,
+            );
+            matched = _matches(splitSeed, retried);
+          }
+        }
+      }
       final isCurrent =
           recommendationTitleKey(seed.title) ==
           recommendationTitleKey(current.title);
@@ -135,8 +167,7 @@ class DoubanRecommendationService {
         excluded,
       );
       // Already committed to suggestion fallbacks: skip paid related lookups.
-      for (final subject
-          in wantsFallback ? const <_Subject>[] : _matches(seed, suggestions)) {
+      for (final subject in matched) {
         if (subject.id.isEmpty || !lookedUp.add(subject.key)) continue;
         var subjects = _subjects(
           await _related('movie', subject.id, outcome: outcome),
@@ -263,7 +294,20 @@ class DoubanRecommendationService {
         Uri.https('movie.douban.com', '/j/subject_suggest', {'q': query}),
       ),
     );
-    final ranked = _rankCandidates(query, mediaType, year, suggestions);
+    var ranked = _rankCandidates(query, mediaType, year, suggestions);
+    if (ranked.isEmpty && !_closed) {
+      final split = _splitYear(query, expectedYear: year);
+      if (split != null) {
+        final retried = _subjects(
+          await _request(
+            Uri.https('movie.douban.com', '/j/subject_suggest', {
+              'q': split.query,
+            }),
+          ),
+        );
+        ranked = _rankCandidates(split.query, mediaType, split.year, retried);
+      }
+    }
     if (ranked.isEmpty || _closed) return 0;
     final best = ranked.first;
     if (best.rating > 0) return best.rating;
@@ -276,6 +320,24 @@ class DoubanRecommendationService {
       ),
     );
     return _rating(_map(root['subject'] ?? root));
+  }
+
+  SplitYearQuery? _splitYear(String title, {int expectedYear = 0}) {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) return null;
+    final cleaned = cleanTitle(trimmed);
+    final split =
+        splitYearQuery(
+          keyword: cleaned,
+          sourceTitle: trimmed,
+          expectedYear: expectedYear,
+        ) ??
+        splitYearQuery(keyword: cleaned, sourceTitle: trimmed);
+    if (split == null ||
+        normalizeTitle(split.query) == normalizeTitle(trimmed)) {
+      return null;
+    }
+    return split;
   }
 
   /// 候选排序（对齐安卓 `rankDoubanSubjects` 的权重视角）。
@@ -577,9 +639,7 @@ class DoubanRecommendationService {
     final rating = _rating(rich);
     final poster = (candidate.posterUrl ?? '').trim();
     final cover = _text(rich, const ['cover_url']);
-    final subtitle = _cardSubtitleParts(
-      _text(rich, const ['card_subtitle']),
-    );
+    final subtitle = _cardSubtitleParts(_text(rich, const ['card_subtitle']));
     return MetaCandidate(
       identity: candidate.identity,
       title: candidate.title,
@@ -593,6 +653,8 @@ class DoubanRecommendationService {
       seasonLabel: candidate.seasonLabel,
       facts: subtitle.facts.isEmpty ? null : subtitle.facts,
       people: subtitle.people,
+      isAnimation:
+          _doubanFactsIsAnimation(subtitle.facts) ?? candidate.isAnimation,
     );
   }
 
@@ -601,6 +663,18 @@ class DoubanRecommendationService {
   /// 四段是常态；纪录片常见三段（`地区 / 类型 / 导演`，没有主演）。三段时
   /// 最后一段可能是有声片主持人而不是导演，因此只标「主创」——错标角色比
   /// 不标更糟。三段以下不猜，整段留在事实行。
+  bool? _doubanFactsIsAnimation(String facts) {
+    final text = facts.trim();
+    if (text.isEmpty) return null;
+    final lower = text.toLowerCase();
+    if (lower.contains('动画') ||
+        lower.contains('動畫') ||
+        lower.contains('animation')) {
+      return true;
+    }
+    return text.contains('·') ? false : null;
+  }
+
   ({String facts, String? people}) _cardSubtitleParts(String raw) {
     final parts = raw
         .split('/')

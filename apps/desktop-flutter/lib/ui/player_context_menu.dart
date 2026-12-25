@@ -43,6 +43,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'glass_widgets.dart';
 import 'tokens.dart';
@@ -172,7 +173,7 @@ double _clampStart(double value, double maxStart) => maxStart <= _viewportMargin
 /// 1. `Positioned.fill` + `GestureDetector(onTap: 关闭)`：点外关闭；
 /// 2. 本 widget：菜单本体（第 1 列，以及它飞出的所有子列）。
 ///
-/// 所以 [onDismiss] 由**调用方**持有：本 widget 不吞指针也不抢焦点
+/// 所以 [onDismiss] 由**调用方**持有：本 widget 不吞菜单外的指针
 /// （`design/04` §5.3、§5.1 要求菜单打开时右键仍能移动菜单，那需要页面层的
 /// `onSecondaryTapDown` 还能收到事件，全屏遮罩不能由菜单本体自己铺）。
 class PlayerContextMenu extends StatefulWidget {
@@ -198,10 +199,8 @@ class PlayerContextMenu extends StatefulWidget {
 
   /// 菜单关闭回调。
   ///
-  /// **本 widget 目前不调用它**：点外关闭由调用方的全屏遮罩完成，`Esc` 由
-  /// 调用方的内层 `CallbackShortcuts` 完成（`design/04` §5.3）。保留这个参数
-  /// 是为了让菜单层的「关闭」只有一个入口——菜单层要加其它关闭途径
-  /// （例如未来的键盘导航取消）时不必再改调用方签名。
+  /// `Esc` 与调用方的点外遮罩共用此入口。菜单内部隔离键盘事件，
+  /// 防止菜单导航同时触发底层播放器快捷键。
   final VoidCallback onDismiss;
 
   /// Layout in logical pixels, for hosts that expose only the visible menu columns.
@@ -215,6 +214,94 @@ class PlayerContextMenu extends StatefulWidget {
 }
 
 class _PlayerContextMenuState extends State<PlayerContextMenu> {
+  final _focusScope = FocusScopeNode(debugLabel: 'player context menu');
+  final _rowFocus = <String, FocusNode>{};
+  FocusNode? _previousFocus;
+  ModalRoute<Object?>? _ownerRoute;
+
+  @override
+  void initState() {
+    super.initState();
+    _previousFocus = FocusManager.instance.primaryFocus;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ownerRoute = ModalRoute.of(context);
+  }
+
+  FocusNode _focusFor(int level, PlayerMenuItem item) => _rowFocus.putIfAbsent(
+    _rowKeyOf(level, item.id),
+    () => FocusNode(debugLabel: item.label),
+  );
+
+  void _focusItem(int level, PlayerMenuItem item) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final focus = _focusFor(level, item);
+      focus.requestFocus();
+      final context = focus.context;
+      if (context != null) Scrollable.ensureVisible(context);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+    final levels = _visibleLevels();
+    var level = 0;
+    PlayerMenuItem? current;
+    for (var i = 0; i < levels.length; i++) {
+      for (final item in levels[i]) {
+        if (_focusFor(i, item).hasPrimaryFocus) {
+          level = i;
+          current = item;
+        }
+      }
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape) {
+      widget.onDismiss();
+    } else if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.tab) {
+      final enabled = levels[level].where((item) => item.enabled).toList();
+      if (enabled.isNotEmpty) {
+        final backwards =
+            key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.tab &&
+                HardwareKeyboard.instance.isShiftPressed;
+        final index = enabled.indexWhere((item) => item.id == current?.id);
+        final next = (index + (backwards ? -1 : 1)) % enabled.length;
+        _focusItem(level, enabled[next]);
+      }
+    } else if (key == LogicalKeyboardKey.arrowLeft && level > 0) {
+      final parent = _findById(levels[level - 1], _openIds[level - 1]);
+      setState(() => _openIds.removeRange(level - 1, _openIds.length));
+      if (parent != null) _focusItem(level - 1, parent);
+    } else if (current != null &&
+        current.enabled &&
+        (key == LogicalKeyboardKey.arrowRight ||
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.space)) {
+      if (current.children.isNotEmpty && level + 1 < _maxFlyoutDepth) {
+        _cancelCollapse();
+        setState(() {
+          _openIds.removeRange(level, _openIds.length);
+          _openIds.add(current!.id);
+        });
+        final enabled = current.children.where((item) => item.enabled);
+        if (enabled.isNotEmpty) _focusItem(level + 1, enabled.first);
+      } else if (key != LogicalKeyboardKey.arrowRight) {
+        current.onSelect?.call();
+      }
+    }
+    return KeyEventResult.handled;
+  }
+
   /// 展开路径：`_openIds[k]` 是**第 k+1 列**里那个正弹出下一列的项的 id。
   ///
   /// 用一个「路径」而不是「已展开 id 的集合」：飞出式菜单里「三列同时开着但彼此
@@ -273,6 +360,22 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
     // 「setState() called after dispose()」。而「指针离开父项」常常就是菜单被
     // 关掉的原因，这条路径在真实使用里非常容易走到。
     _collapseTimer?.cancel();
+    final restore = _focusScope.hasFocus;
+    final previous = _previousFocus;
+    final owner = _ownerRoute;
+    _focusScope.dispose();
+    for (final focus in _rowFocus.values) {
+      focus.dispose();
+    }
+    if (restore) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if ((owner?.isCurrent ?? false) &&
+            previous?.context != null &&
+            previous!.canRequestFocus) {
+          previous.requestFocus();
+        }
+      });
+    }
     super.dispose();
   }
 
@@ -340,20 +443,20 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
     final next = _columnLefts(width, levels.length + 1);
     final columns = <Widget>[];
     final bounds = <Rect>[];
+    final bottom = widget.viewport.height - _viewportMargin;
     var columnTop = widget.anchor.dy;
     for (var level = 0; level < levels.length; level++) {
       if (level > 0) {
         columnTop =
             _rowTops[_rowKeyOf(level - 1, _openIds[level - 1])] ?? columnTop;
       }
-      final height = math.min(
-        levels[level].length * _itemHeight + 2 * AppSpace.xs,
-        math.max(0.0, widget.viewport.height - 2 * _viewportMargin),
-      );
+      final contentHeight = levels[level].length * _itemHeight;
+      // 只有根列为容纳内容上移；子列贴着父行，放不下的部分在列内滚动。
       columnTop = _clampStart(
         columnTop,
-        widget.viewport.height - height - _viewportMargin,
+        level == 0 ? bottom - contentHeight : bottom,
       );
+      final height = math.min(contentHeight, math.max(0.0, bottom - columnTop));
       if (widget.onColumnBoundsChanged != null) {
         bounds.add(Rect.fromLTWH(lefts[level], columnTop, width, height));
       }
@@ -380,7 +483,11 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
 
     // 全窗口大小的坐标底板，各列用 `Positioned` 自己摆（理由见库注释）。
     return Positioned.fill(
-      child: Stack(key: _rootKey, children: columns),
+      child: FocusScope(
+        node: _focusScope,
+        onKeyEvent: _onKey,
+        child: Stack(key: _rootKey, children: columns),
+      ),
     );
   }
 
@@ -547,7 +654,6 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
                   return false;
                 },
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(vertical: AppSpace.xs),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
@@ -604,6 +710,8 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
     final leading = item.leadingIcon(color);
     final row = InkWell(
       key: ValueKey('player-menu-item-${item.id}'),
+      focusNode: _focusFor(level, item),
+      autofocus: level == 0 && item.id == _sectionRows().first.id,
       onTap: !item.enabled
           ? null
           : () {
@@ -621,45 +729,53 @@ class _PlayerContextMenuState extends State<PlayerContextMenu> {
               }
               item.onSelect?.call();
             },
-      child: SizedBox(
-        height: _itemHeight,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-          child: Row(
-            children: [
-              if (leading != null) ...[
-                leading,
-                const SizedBox(width: AppSpace.sm),
-              ],
-              Expanded(
-                child: Text(
-                  item.label,
-                  style: theme.textTheme.bodyMedium?.copyWith(color: color),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+      child: Ink(
+        decoration: item.selected
+            ? BoxDecoration(
+                color: semantic.magnitude.withValues(
+                  alpha: item.enabled ? 0.14 : 0.07,
                 ),
-              ),
-              if (item.selected)
-                Icon(Icons.check, size: 16, color: semantic.magnitude),
-              if (hasEffectiveChild)
-                Padding(
-                  padding: const EdgeInsets.only(left: AppSpace.xs),
-                  child: Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: semantic.magnitude,
-                      shape: BoxShape.circle,
-                    ),
+              )
+            : null,
+        child: SizedBox(
+          height: _itemHeight,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
+            child: Row(
+              children: [
+                if (leading != null) ...[
+                  leading,
+                  const SizedBox(width: AppSpace.sm),
+                ],
+                Expanded(
+                  child: Text(
+                    item.label,
+                    style: theme.textTheme.bodyMedium?.copyWith(color: color),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
-              if (hasChildren)
-                Icon(
-                  opensLeft ? Icons.chevron_left : Icons.chevron_right,
-                  size: 16,
-                  color: color,
-                ),
-            ],
+                if (item.selected) Icon(Icons.check, size: 16, color: color),
+                if (hasEffectiveChild)
+                  Padding(
+                    padding: const EdgeInsets.only(left: AppSpace.xs),
+                    child: Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: semantic.magnitude,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                if (hasChildren)
+                  Icon(
+                    opensLeft ? Icons.chevron_left : Icons.chevron_right,
+                    size: 16,
+                    color: color,
+                  ),
+              ],
+            ),
           ),
         ),
       ),

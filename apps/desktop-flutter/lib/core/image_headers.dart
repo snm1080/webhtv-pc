@@ -26,11 +26,33 @@ final RegExp _imageDirective = RegExp(
 );
 final RegExp _uriScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:');
 
+/// ByteImg 签名图床的 HEIC 头像（红果演员墙 `*-novel-sign.byteimg.com`
+/// `~tplv-resize:200:0.heic?x-signature=…`）：Flutter Windows 无 HEIC 解码器，
+/// 卡片全是破图（用户反馈 2026-12-25）。签名覆盖路径，改扩展名会 403；
+/// 但同一资源在无签名 host 上可直接取 JPEG（实测
+/// `p6-novel.byteimg.com/…~tplv-resize:200:0.jpeg` 200 image/jpeg）。
+/// 故把 `-sign.byteimg.com` 的 `.heic` 图重写到无签名 host 的 `.jpeg` 并丢弃
+/// 签名 query；其余 URL 原样。
+String normalizeByteimgHeic(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return url;
+  final host = uri.host.toLowerCase();
+  if (!host.endsWith('-sign.byteimg.com')) return url;
+  if (!uri.path.toLowerCase().endsWith('.heic')) return url;
+  return uri
+      .replace(
+        host: host.replaceFirst('-sign.byteimg.com', '.byteimg.com'),
+        path: '${uri.path.substring(0, uri.path.length - 5)}.jpeg',
+        query: '',
+      )
+      .toString();
+}
+
 /// Splits inline image directives from the URL that NetworkImage must request.
 ParsedImageUrl parseImageUrl(String raw) {
   final value = raw.trim();
   final marker = _imageDirective.firstMatch(value)?.start ?? value.length;
-  final url = value.substring(0, marker);
+  final url = normalizeByteimgHeic(value.substring(0, marker));
   final headers = <String, String>{};
   if (marker == value.length) return ParsedImageUrl(url, headers);
   String? valueAfter(String directive) {

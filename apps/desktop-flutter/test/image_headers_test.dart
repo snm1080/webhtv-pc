@@ -174,4 +174,23 @@ void main() {
       expect(installed!.createHttpClient(null).userAgent, imageUserAgent);
     });
   });
+
+  group('ByteImg HEIC 头像重写（红果演员墙）', () {
+    test('签名 host 的 .heic 重写为无签名 host 的 .jpeg 并丢弃签名', () {
+      const raw =
+          'https://p6-novel-sign.byteimg.com/novel-pic/abc~tplv-resize:200:0.heic'
+          '?lk3s=8ed66eb1&x-expires=1805952244&x-signature=xyz%3D';
+      expect(
+        parseImageUrl(raw).url,
+        'https://p6-novel.byteimg.com/novel-pic/abc~tplv-resize:200:0.jpeg',
+      );
+    });
+
+    test('非 byteimg / 非 heic 原样', () {
+      const jpg = 'https://p6-novel-sign.byteimg.com/novel-pic/abc.jpeg?x=1';
+      expect(parseImageUrl(jpg).url, jpg);
+      const other = 'https://example.com/a.heic?x=1';
+      expect(parseImageUrl(other).url, other);
+    });
+  });
 }

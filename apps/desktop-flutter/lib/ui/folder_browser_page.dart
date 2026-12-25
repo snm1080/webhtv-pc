@@ -182,6 +182,21 @@ class _FolderBrowserPageState extends State<FolderBrowserPage> {
       return;
     }
     if (!isVideoCandidate(item)) return;
+    // 整部剧条目（演员作品等）进详情页选集，不当文件直播第一集。
+    if (isSeriesFolderItem(item)) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DetailPage(
+            state: widget.state,
+            vod: item,
+            sourceContext: widget.sourceContext,
+            sourceSiteKey: browser.site.key,
+            fromFolder: true,
+          ),
+        ),
+      );
+      return;
+    }
     final feedback = AsyncActionFeedback.begin(
       context,
       '正在准备播放：${item.vodName}',

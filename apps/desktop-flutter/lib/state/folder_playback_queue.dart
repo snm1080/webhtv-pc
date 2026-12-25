@@ -296,6 +296,30 @@ const Set<String> _nonVideoExtensions = {
   'ape',
 };
 
+final RegExp _seriesRemarks = RegExp(
+  r'(全|共)\s*\d+\s*集|更新至\s*第?\s*\d+\s*集|\d+\s*集全',
+);
+const Set<String> _videoExtensions = {
+  'mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'ts', 'm2ts',
+  'rmvb', 'rm', 'mpg', 'mpeg', 'm4v', '3gp', 'iso',
+};
+
+/// 目录里混入的「整部剧」条目（红果演员作品：备注「全87集 · 热度」）：
+/// 它不是可直接播放的文件，点开应进详情页选集，而不是当文件直播第一集
+/// （用户反馈 2026-12-25）。判据：非目录、标题无视频文件后缀、备注带
+/// 集数总量。网盘文件（带后缀或备注为大小/日期）不受影响，仍直接播放。
+bool isSeriesFolderItem(Vod item) {
+  if (item.isFolder || isBridgeFolderVodId(item.vodId)) return false;
+  if (item.vodTag == 'action' || item.extra['action'] != null) return false;
+  final name = item.vodName.trim();
+  final dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1 &&
+      _videoExtensions.contains(name.substring(dot + 1).toLowerCase())) {
+    return false;
+  }
+  return _seriesRemarks.hasMatch(item.vodRemarks ?? '');
+}
+
 /// 文件候选 = 非目录、非动作项、非明显非视频附件；无后缀标题留给详情确认。
 bool isVideoCandidate(Vod item) {
   if (item.isFolder || isBridgeFolderVodId(item.vodId)) return false;

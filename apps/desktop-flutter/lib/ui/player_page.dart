@@ -5655,6 +5655,7 @@ class _PlayerPageState extends State<PlayerPage>
       starter: widget.externalPlayerStarter,
       closeWhenFinished: true,
       onStarted: (process) => launchedProcess = process,
+      speed: state.externalPlayerSpeed,
     );
     // 启动期间用户可能已换集/离开：本次加载已被新一代取代时什么都不做，
     // 由新一代自己的 _load 决定播法（它若也命中会再 launch 一次）。
@@ -5954,6 +5955,7 @@ class _PlayerPageState extends State<PlayerPage>
         executable: executable,
         url: _request.url,
         starter: widget.externalPlayerStarter,
+        speed: widget.state.externalPlayerSpeed,
       );
       if (!isCurrent()) return;
       if (!result.ok) {
@@ -5981,6 +5983,8 @@ class _PlayerPageState extends State<PlayerPage>
         pathMissing: pathMissing,
         autoExternalPlayer: widget.state.autoExternalPlayer,
         onAutoExternalPlayerChanged: widget.state.setAutoExternalPlayer,
+        externalPlayerSpeed: widget.state.externalPlayerSpeed,
+        onExternalPlayerSpeedChanged: widget.state.setExternalPlayerSpeed,
       ),
     );
     if (!mounted || chosen == null) return null;

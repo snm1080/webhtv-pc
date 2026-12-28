@@ -16,6 +16,8 @@ class ExternalPlayerPickerDialog extends StatefulWidget {
     this.blurBackdrop = true,
     this.autoExternalPlayer,
     this.onAutoExternalPlayerChanged,
+    this.externalPlayerSpeed,
+    this.onExternalPlayerSpeedChanged,
   });
 
   final Future<List<ExternalPlayer>> Function() loadPlayers;
@@ -33,6 +35,23 @@ class ExternalPlayerPickerDialog extends StatefulWidget {
   /// 才在列表上方显示开关，两者缺一则不显示（保持对话框原有用途不变）。
   final bool? autoExternalPlayer;
   final Future<bool> Function(bool enabled)? onAutoExternalPlayerChanged;
+
+  /// 「固定倍速」的当前值；与 [onExternalPlayerSpeedChanged] 一起提供时
+  /// 才显示倍速选择行。1 = 不固定。
+  final double? externalPlayerSpeed;
+  final Future<bool> Function(double speed)? onExternalPlayerSpeedChanged;
+
+  /// 倍速档位：1x 是「不固定」，其余每集启动都重新带上。
+  static const List<double> speedChoices = [
+    1,
+    0.75,
+    1.25,
+    1.5,
+    1.75,
+    2,
+    2.5,
+    3,
+  ];
 
   @override
   State<ExternalPlayerPickerDialog> createState() =>
@@ -52,13 +71,30 @@ class _ExternalPlayerPickerDialogState
   bool _saving = false;
   bool _loadFailed = false;
   bool _autoExternal = false;
+  double _speed = 1;
 
   @override
   void initState() {
     super.initState();
     _selectedPath = widget.selectedPath;
     _autoExternal = widget.autoExternalPlayer ?? false;
+    _speed = widget.externalPlayerSpeed ?? 1;
     _load();
+  }
+
+  Future<void> _setSpeed(double value) async {
+    final callback = widget.onExternalPlayerSpeedChanged;
+    if (callback == null) return;
+    final previous = _speed;
+    setState(() => _speed = value);
+    final saved = await callback(value);
+    if (!mounted) return;
+    if (!saved) {
+      setState(() {
+        _speed = previous;
+        _error = '设置保存失败，请重试。';
+      });
+    }
   }
 
   Future<void> _setAutoExternal(bool value) async {
@@ -264,6 +300,35 @@ class _ExternalPlayerPickerDialogState
                       value: _autoExternal,
                       onChanged: _setAutoExternal,
                     ),
+                  if (widget.onExternalPlayerSpeedChanged != null) ...[
+                    const Padding(
+                      padding: EdgeInsets.only(top: AppSpace.sm),
+                      child: Text('固定倍速'),
+                    ),
+                    const Text(
+                      '每集打开外部播放器时都带上这个倍速，自动连播下一集不回落 1x。'
+                      '对 MPC-BE 与 MPV/mpv.net 生效；1x 为不固定。',
+                    ),
+                    const SizedBox(height: AppSpace.sm),
+                    Wrap(
+                      spacing: AppSpace.sm,
+                      runSpacing: AppSpace.sm,
+                      children: [
+                        for (final choice
+                            in ExternalPlayerPickerDialog.speedChoices)
+                          ChoiceChip(
+                            label: Text(
+                              choice == 1
+                                  ? '1x 不固定'
+                                  : '${formatExternalSpeed(choice)}x',
+                            ),
+                            selected: _speed == choice,
+                            onSelected: (_) => _setSpeed(choice),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: AppSpace.sm),
+                  ],
                   if (_error != null) _errorText(),
                   Expanded(
                     child: _loading

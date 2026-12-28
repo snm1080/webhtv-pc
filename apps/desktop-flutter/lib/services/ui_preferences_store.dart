@@ -223,6 +223,13 @@ class UiPreferencesStore {
   /// 「要不要自动把可外挂的播放交给它」，两者独立变化、独立缺席。
   bool? _autoExternalPlayer;
 
+  /// 外部播放器固定倍速的**显式**设置；null 表示从未设置过（1x 不固定）。
+  ///
+  /// 外部播放器每集都是新进程、倍速不跨集保留，所以倍速由本应用记住，
+  /// 每次启动（含自动连播的下一集）重新带上。只对 MPC-BE（slave API）
+  /// 与 MPV/mpv.net（`--speed`）生效，见 `ExternalPlayers.launch`。
+  double? _externalPlayerSpeed;
+
   /// 播放参数的**显式**设置；null 表示从未设置过（用默认值）。
   ///
   /// Phase 9 起新增。默认值必须等价于 Phase 0–8 的行为，见
@@ -440,6 +447,10 @@ class UiPreferencesStore {
 
   /// 「自动外挂」是否开启；从未设置过 = 关闭。
   bool get autoExternalPlayer => _autoExternalPlayer ?? false;
+
+  /// 外部播放器固定倍速；从未设置过 = 1（不固定）。
+  double get externalPlayerSpeed =>
+      ExternalPlayers.normalizeExternalSpeed(_externalPlayerSpeed ?? 1);
 
   List<ExternalPlayer> listExternalPlayers(List<ExternalPlayer> scanned) =>
       _externalPlayerCatalog.list(
@@ -810,6 +821,15 @@ class UiPreferencesStore {
           // 自动外挂：只接受 bool；非法值忽略（回落默认关闭）。
           final autoExternal = ui['autoExternalPlayer'];
           if (autoExternal is bool) _autoExternalPlayer = autoExternal;
+          // 固定倍速：只接受有限正数；非法值忽略（回落 1x 不固定）。
+          final externalSpeed = ui['externalPlayerSpeed'];
+          if (externalSpeed is num &&
+              externalSpeed.isFinite &&
+              externalSpeed > 0) {
+            _externalPlayerSpeed = ExternalPlayers.normalizeExternalSpeed(
+              externalSpeed.toDouble(),
+            );
+          }
         }
         // 顶层段（Phase 9）：与 `ui` 段同级，不能被 `ui` 是否存在影响。
         final player = decoded['player'];
@@ -1120,6 +1140,15 @@ class UiPreferencesStore {
   Future<bool> rememberAutoExternalPlayer(bool enabled) {
     if (_autoExternalPlayer == enabled) return Future.value(true);
     _autoExternalPlayer = enabled;
+    return _persist();
+  }
+
+  /// 记住外部播放器固定倍速（1 = 不固定）。显式选过才写盘，
+  /// 与 [rememberAutoExternalPlayer] 同一口径。
+  Future<bool> rememberExternalPlayerSpeed(double speed) {
+    final normalized = ExternalPlayers.normalizeExternalSpeed(speed);
+    if (_externalPlayerSpeed == normalized) return Future.value(true);
+    _externalPlayerSpeed = normalized;
     return _persist();
   }
 
@@ -1656,6 +1685,8 @@ class UiPreferencesStore {
     'playerButtons',
     'externalPlayerPath',
     'externalPlayers',
+    'autoExternalPlayer',
+    'externalPlayerSpeed',
   };
 
   bool _doPersist() {
@@ -1761,6 +1792,11 @@ class UiPreferencesStore {
         // 自动外挂：显式切过才写（含 false），缺席 = 默认关闭。
         final autoExternal = _autoExternalPlayer;
         if (autoExternal != null) ui['autoExternalPlayer'] = autoExternal;
+        // 固定倍速：显式选过才写（含 1），缺席 = 不固定。
+        final externalSpeed = _externalPlayerSpeed;
+        if (externalSpeed != null) {
+          ui['externalPlayerSpeed'] = externalSpeed;
+        }
         if (!_externalPlayerCatalog.isEmpty) {
           ui['externalPlayers'] = _externalPlayerCatalog.toJson();
         }

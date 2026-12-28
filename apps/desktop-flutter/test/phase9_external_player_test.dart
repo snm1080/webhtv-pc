@@ -391,6 +391,169 @@ void main() {
     });
   });
 
+  group('固定倍速（ExternalPlayers.launch speed）', () {
+    test('mpvnet 带 --speed，播完自关参数保留', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\mpv.net\mpvnet.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        speed: 1.5,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, [
+        '--idle=no',
+        '--speed=1.5',
+        'http://127.0.0.1:51234/p/token/YWJj',
+      ]);
+    });
+
+    test('MPC-BE 走 slave：/slave 句柄在 /play /close 之前', () async {
+      List<String>? usedArgs;
+      double? hostSpeed;
+      final host = _FakeSlaveHost(4242);
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        speed: 1.25,
+        slaveHostFactory: (speed) {
+          hostSpeed = speed;
+          return host;
+        },
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(hostSpeed, 1.25);
+      expect(usedArgs, [
+        '/slave',
+        '4242',
+        '/play',
+        '/close',
+        'http://127.0.0.1:51234/p/token/YWJj',
+      ]);
+      expect(host.disposed, isFalse, reason: '宿主要活到加载完成后发倍速');
+    });
+
+    test('MPC-BE slave 宿主建不起来时回落普通启动', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        speed: 2,
+        slaveHostFactory: (_) => null,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, [
+        '/play',
+        '/close',
+        'http://127.0.0.1:51234/p/token/YWJj',
+      ]);
+    });
+
+    test('倍速 1（不固定）时不建 slave 宿主、argv 不变', () async {
+      List<String>? usedArgs;
+      var factoryCalled = false;
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        closeWhenFinished: true,
+        speed: 1,
+        slaveHostFactory: (_) {
+          factoryCalled = true;
+          return _FakeSlaveHost(1);
+        },
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(factoryCalled, isFalse);
+      expect(usedArgs, [
+        '/play',
+        '/close',
+        'http://127.0.0.1:51234/p/token/YWJj',
+      ]);
+    });
+
+    test('启动失败时释放 slave 宿主', () async {
+      final host = _FakeSlaveHost(4242);
+      final result = await ExternalPlayers.launch(
+        executable: r'C:\Program Files\MPC-BE x64\mpc-be64.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        speed: 1.5,
+        slaveHostFactory: (_) => host,
+        starter: (_, _) async => throw const ProcessException('mpc', []),
+      );
+      expect(result.ok, isFalse);
+      expect(host.disposed, isTrue);
+    });
+
+    test('其他播放器不吃倍速参数', () async {
+      List<String>? usedArgs;
+      final result = await ExternalPlayers.launch(
+        executable: r'D:\VLC\vlc.exe',
+        url: 'http://127.0.0.1:51234/p/token/YWJj',
+        exists: (_) => true,
+        speed: 1.5,
+        starter: (_, arguments) async {
+          usedArgs = arguments;
+          return _FakeProcess();
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(usedArgs, ['http://127.0.0.1:51234/p/token/YWJj']);
+    });
+
+    test('倍速归一化：非法回落 1，超范围钳制', () {
+      expect(ExternalPlayers.normalizeExternalSpeed(double.nan), 1);
+      expect(ExternalPlayers.normalizeExternalSpeed(0), 1);
+      expect(ExternalPlayers.normalizeExternalSpeed(-2), 1);
+      expect(ExternalPlayers.normalizeExternalSpeed(0.1), 0.25);
+      expect(ExternalPlayers.normalizeExternalSpeed(10), 4);
+      expect(ExternalPlayers.normalizeExternalSpeed(1.5), 1.5);
+      expect(formatExternalSpeed(1.5), '1.5');
+      expect(formatExternalSpeed(2), '2');
+      expect(formatExternalSpeed(1.25), '1.25');
+    });
+
+    test('固定倍速设置往返持久化，改回 1 也落盘', () async {
+      final store = UiPreferencesStore(path: settingsPath);
+      await store.load();
+      expect(store.externalPlayerSpeed, 1);
+      await store.rememberExternalPlayerSpeed(1.5);
+
+      final reloaded = UiPreferencesStore(path: settingsPath);
+      await reloaded.load();
+      expect(reloaded.externalPlayerSpeed, 1.5);
+
+      await reloaded.rememberExternalPlayerSpeed(1);
+      final again = UiPreferencesStore(path: settingsPath);
+      await again.load();
+      expect(again.externalPlayerSpeed, 1);
+      final ui = (readRaw()['ui'] as Map?) ?? const {};
+      expect(ui['externalPlayerSpeed'], 1);
+    });
+  });
+
   group('播完自关与进程回交（ExternalPlayers.launch）', () {
     test('MPC-BE 播完自关：开关在目标之前，/play /close 齐全', () async {
       List<String>? usedArgs;
@@ -870,4 +1033,17 @@ void main() {
 class _FakeProcess implements Process {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// MPC-BE slave 宿主替身：只记句柄与释放，不建真窗口。
+class _FakeSlaveHost implements MpcBeSlaveHost {
+  _FakeSlaveHost(this.hostWindow);
+
+  @override
+  final int hostWindow;
+
+  bool disposed = false;
+
+  @override
+  void dispose() => disposed = true;
 }

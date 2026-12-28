@@ -3060,6 +3060,20 @@ class AppState extends ChangeNotifier
     return ok;
   }
 
+  /// 外部播放器固定倍速（1 = 不固定）。每次外挂启动都带上，
+  /// 自动连播的下一集也不回落 1x。
+  double get externalPlayerSpeed =>
+      _uiPreferences?.externalPlayerSpeed ?? 1;
+
+  /// 持久化外部播放器固定倍速。
+  Future<bool> setExternalPlayerSpeed(double speed) async {
+    final store = _uiPreferences;
+    if (store == null) return false;
+    final ok = await store.rememberExternalPlayerSpeed(speed);
+    _notifyIfAlive();
+    return ok;
+  }
+
   /// 持久化外部播放器路径。传空串等于清除配置。
   Future<bool> setExternalPlayerPath(String? path) async {
     final store = _uiPreferences;

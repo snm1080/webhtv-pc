@@ -20,6 +20,10 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'mpc_be_slave.dart';
+
+export 'mpc_be_slave.dart' show MpcBeSlaveHost, formatExternalSpeed;
+
 /// 一个可用的外部播放器。
 class ExternalPlayer {
   const ExternalPlayer({required this.name, required this.executable});
@@ -348,6 +352,15 @@ ConvertTo-Json -InputObject \$result -Compress
   /// 方式随之分岔：没人等退出时仍用 detached（进程与应用脱钩）；有人等
   /// 时改用普通模式——detached 进程的 `exitCode` 永远不会完成。注入了
   /// [starter] 时一律用注入的，进程原样转交 [onStarted]。
+  ///
+  /// [speed] 是固定倍速（1 = 不固定，argv 与未开启时逐字一致）：
+  /// - MPV/mpv.net：命令行 `--speed=<值>`，每集启动都带，连播不丢；
+  /// - MPC-BE：没有倍速命令行开关，走 slave API——以
+  ///   `/slave <宿主句柄>` 启动，加载完成后宿主发 `CMD_SETSPEED`
+  ///   （见 `mpc_be_slave.dart`）。宿主建不起来时回落普通启动，
+  ///   只是倍速不生效，不挡播放；
+  /// - 其他播放器没有等价契约，传了也只当没传。
+  /// [slaveHostFactory] 供测试注入假宿主。
   static Future<ExternalPlayerLaunchResult> launch({
     required String executable,
     required String url,
@@ -356,6 +369,8 @@ ConvertTo-Json -InputObject \$result -Compress
     starter,
     bool closeWhenFinished = false,
     void Function(Process process)? onStarted,
+    double speed = 1,
+    MpcBeSlaveHost? Function(double speed)? slaveHostFactory,
   }) async {
     final target = url.trim();
     final exe = executable.trim();
@@ -393,12 +408,25 @@ ConvertTo-Json -InputObject \$result -Compress
     // 正是靠这个退出推断「这一集播完了」。开关写在目标之前，与两家
     // 各自的 `[开关] [文件]` 顺序一致；其他播放器没有等价开关，
     // argv 保持原样。
-    final arguments = !closeWhenFinished
-        ? <String>[argument]
-        : isMpcBe(exe)
-        ? <String>['/play', '/close', argument]
+    final fixedSpeed = normalizeExternalSpeed(speed);
+    MpcBeSlaveHost? slaveHost;
+    if (fixedSpeed != 1 && isMpcBe(exe)) {
+      slaveHost = (slaveHostFactory ?? createMpcBeSlaveHost)(fixedSpeed);
+    }
+    final arguments = isMpcBe(exe)
+        ? <String>[
+            if (slaveHost != null) ...['/slave', '${slaveHost.hostWindow}'],
+            if (closeWhenFinished || slaveHost != null) '/play',
+            if (closeWhenFinished) '/close',
+            argument,
+          ]
         : isMpv(exe)
-        ? <String>['--idle=no', argument]
+        ? <String>[
+            if (closeWhenFinished) '--idle=no',
+            if (fixedSpeed != 1)
+              '--speed=${formatExternalSpeed(fixedSpeed)}',
+            argument,
+          ]
         : <String>[argument];
     try {
       final process = await (starter ??
@@ -409,8 +437,17 @@ ConvertTo-Json -InputObject \$result -Compress
       onStarted?.call(process);
       return const ExternalPlayerLaunchResult.success();
     } catch (error) {
+      slaveHost?.dispose();
       return ExternalPlayerLaunchResult.failure('启动播放器失败：$error');
     }
+  }
+
+  /// 固定倍速归一化：非法值（NaN/无穷/≤0）回落 1（不固定），
+  /// 其余钳到 [0.25, 4]——MPC-BE `SetPlayingRate` 低于 0.125 会暂停，
+  /// MPV `--speed` 也没必要给到离谱的值。
+  static double normalizeExternalSpeed(double speed) {
+    if (!speed.isFinite || speed <= 0) return 1;
+    return speed.clamp(0.25, 4).toDouble();
   }
 
   static Future<Process> _startDetached(

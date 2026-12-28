@@ -65,13 +65,11 @@ const int _psPlay = 0;
 /// [timerFactory] 供测试注入假时钟。
 class MpcBeSpeedScheduler {
   MpcBeSpeedScheduler({
-    required void Function() send,
-    required bool Function() ready,
+    required this._send,
+    required this._ready,
     Timer Function(Duration, void Function())? timerFactory,
     DateTime Function()? nowFactory,
-  }) : _send = send,
-       _ready = ready,
-       _timerFactory = timerFactory ?? Timer.new,
+  }) : _timerFactory = timerFactory ?? Timer.new,
        _now = nowFactory ?? DateTime.now;
 
   final void Function() _send;

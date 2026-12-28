@@ -300,35 +300,41 @@ class _ExternalPlayerPickerDialogState
                       value: _autoExternal,
                       onChanged: _setAutoExternal,
                     ),
-                  if (widget.onExternalPlayerSpeedChanged != null) ...[
-                    const Padding(
-                      padding: EdgeInsets.only(top: AppSpace.sm),
-                      child: Text('固定倍速'),
-                    ),
-                    const Text(
-                      '每集打开外部播放器时都带上这个倍速，自动连播下一集不回落 1x。'
-                      '对 MPC-BE 与 MPV/mpv.net 生效；1x 为不固定。',
-                    ),
-                    const SizedBox(height: AppSpace.sm),
-                    Wrap(
-                      spacing: AppSpace.sm,
-                      runSpacing: AppSpace.sm,
-                      children: [
-                        for (final choice
-                            in ExternalPlayerPickerDialog.speedChoices)
-                          ChoiceChip(
-                            label: Text(
-                              choice == 1
-                                  ? '1x 不固定'
-                                  : '${formatExternalSpeed(choice)}x',
+                  if (widget.onExternalPlayerSpeedChanged != null)
+                    // 一行排完：对话框高度固定，倍速区多占一行就会把
+                    // 播放器列表挤到看不见（ListView 懒构建，屏外条目不存在）。
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: AppSpace.sm),
+                      child: Row(
+                        children: [
+                          const Text('固定倍速'),
+                          const SizedBox(width: AppSpace.sm),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  for (final choice
+                                      in ExternalPlayerPickerDialog
+                                          .speedChoices) ...[
+                                    ChoiceChip(
+                                      label: Text(
+                                        choice == 1
+                                            ? '1x 不固定'
+                                            : '${formatExternalSpeed(choice)}x',
+                                      ),
+                                      selected: _speed == choice,
+                                      onSelected: (_) => _setSpeed(choice),
+                                    ),
+                                    const SizedBox(width: AppSpace.sm),
+                                  ],
+                                ],
+                              ),
                             ),
-                            selected: _speed == choice,
-                            onSelected: (_) => _setSpeed(choice),
                           ),
-                      ],
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: AppSpace.sm),
-                  ],
                   if (_error != null) _errorText(),
                   Expanded(
                     child: _loading

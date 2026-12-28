@@ -6,11 +6,18 @@
 /// MPC-BE 用 `WM_COPYDATA` 回报连接与加载状态，宿主再发
 /// `CMD_SETSPEED`（0xA0004008，参数为倍速字符串）。
 ///
-/// 时机：MPC-BE 的 `SetPlayingRate` 在媒体未加载完成
-/// （`m_eMediaLoadState != MLS_LOADED`）时直接返回，所以不能一启动就发，
-/// 要等 `CMD_STATE=MLS_LOADED(2)` / `CMD_PLAYMODE=PS_PLAY(0)` /
-/// `CMD_NOWPLAYING` 任一事件后再发；另加两次定时兜底，防事件漏接。
-/// 重复发同一倍速只是多闪一次 OSD，不改变结果。
+/// 时机（真机实测「大多时候生效、有时候 1x」的竞态，源码核过）：
+/// `CMD_STATE=MLS_LOADED(2)` 在 `OnFilePostOpenMedia` 一开头就发，
+/// 那时直播判定（时长为 0 → `m_bIsLiveOnline`）、自动播放都还没做；
+/// 这时同步发 `CMD_SETSPEED`，`SetPlayingRate` 可能因图还没跑起来
+/// `SetRate` 失败，或随后 `OnPlayPlay` 因直播判定把倍速重置回 1。
+/// 旧版发一次就置位不再重发，于是偶发 1x。
+/// 现在由 [MpcBeSpeedScheduler] 调度：`CMD_NOWPLAYING`（post-open
+/// 末尾才发，直播判定与播放命令都已完成）到达时发，并延迟重发两次
+/// 盖住瞬时失败；`CMD_STATE` 只排一次延迟发送；事件全漏时有盲发
+/// 兜底定时。宿主常驻到 `CMD_DISCONNECT`（或被新一集的宿主替换），
+/// 同一 MPC-BE 实例内切集（单实例转发/播放列表连播）时
+/// `CMD_NOWPLAYING` 再来会再发。重复发同一倍速只是多闪一次 OSD。
 ///
 /// 本文件只在 Windows 上真正建窗口；其他平台 [MpcBeSlaveHost.create]
 /// 返回 null，调用方回落普通启动（倍速不生效，播放不受影响）。
@@ -50,6 +57,124 @@ const int _cmdDisconnect = 0x5000000B;
 const int _cmdSetSpeed = 0xA0004008;
 const int _mlsLoaded = 2;
 const int _psPlay = 0;
+
+/// 倍速发送调度（纯逻辑，可测；Windows 宿主只负责收发消息）。
+///
+/// [send] 真正发一条 `CMD_SETSPEED`；[ready] 为假（还没收到
+/// `CMD_CONNECT`、不知道 MPC-BE 窗口）时发送顺延重试。
+/// [timerFactory] 供测试注入假时钟。
+class MpcBeSpeedScheduler {
+  MpcBeSpeedScheduler({
+    required void Function() send,
+    required bool Function() ready,
+    Timer Function(Duration, void Function())? timerFactory,
+    DateTime Function()? nowFactory,
+  }) : _send = send,
+       _ready = ready,
+       _timerFactory = timerFactory ?? Timer.new,
+       _now = nowFactory ?? DateTime.now;
+
+  final void Function() _send;
+  final bool Function() _ready;
+  final Timer Function(Duration, void Function()) _timerFactory;
+  final DateTime Function() _now;
+
+  final List<Timer> _timers = [];
+  bool _disposed = false;
+  bool _eventSendDone = false;
+  bool _playSendDone = false;
+  int _sendCount = 0;
+  DateTime? _lastSendAt;
+  String? _lastNowPlaying;
+  DateTime? _lastNowPlayingAt;
+
+  /// 每集最多发这么多次，防事件风暴刷 OSD。
+  static const int maxSendsPerCycle = 10;
+
+  /// 两次发送的最小间隔，事件扎堆时合并。
+  static const Duration minInterval = Duration(milliseconds: 600);
+
+  /// 启动盲发兜底：事件全漏（或加载极慢）时按这个节奏试发，
+  /// 一旦事件触发的发送发生就全部取消。
+  void start() {
+    for (final seconds in const [5, 10, 20, 40, 70]) {
+      _schedule(Duration(seconds: seconds), () {
+        if (!_eventSendDone) _trySend();
+      });
+    }
+  }
+
+  /// `CMD_STATE`：loaded 只排延迟发送——它在 post-open 开头就到，
+  /// 立刻发会被随后的直播判定/播放命令重置（见文件头注释）。
+  void onState(int state) {
+    if (state != _mlsLoaded) return;
+    _schedule(const Duration(milliseconds: 800), _trySend);
+  }
+
+  /// `CMD_NOWPLAYING`：post-open 末尾才发，是最可靠的发送点；
+  /// 立即发一次，再延迟重发两次盖瞬时 `SetRate` 失败。
+  /// 同一实例切下一集时文本变化，视为新一轮重新发；
+  /// 相同文本短时间内重复到达只算一次。
+  void onNowPlaying(String text) {
+    final now = _now();
+    if (text == _lastNowPlaying &&
+        _lastNowPlayingAt != null &&
+        now.difference(_lastNowPlayingAt!) < const Duration(seconds: 10)) {
+      return;
+    }
+    _lastNowPlaying = text;
+    _lastNowPlayingAt = now;
+    _eventSendDone = true;
+    _playSendDone = false;
+    _sendCount = 0;
+    _trySend();
+    _schedule(const Duration(milliseconds: 1500), _trySend);
+    _schedule(const Duration(seconds: 4), _trySend);
+  }
+
+  /// `CMD_PLAYMODE=PS_PLAY`：每轮第一次播放时补发一次
+  /// （暂停后恢复不补，免得覆盖用户手动改的倍速）。
+  void onPlayMode(int mode) {
+    if (mode != _psPlay || _playSendDone) return;
+    _playSendDone = true;
+    _eventSendDone = true;
+    _schedule(minInterval, _trySend);
+  }
+
+  void _trySend() {
+    if (_disposed || _sendCount >= maxSendsPerCycle) return;
+    if (!_ready()) {
+      _schedule(const Duration(seconds: 2), _trySend);
+      return;
+    }
+    final now = _now();
+    final last = _lastSendAt;
+    if (last != null && now.difference(last) < minInterval) {
+      _schedule(minInterval - now.difference(last), _trySend);
+      return;
+    }
+    _lastSendAt = now;
+    _sendCount++;
+    _send();
+  }
+
+  void _schedule(Duration delay, void Function() action) {
+    if (_disposed) return;
+    _timers.add(
+      _timerFactory(delay, () {
+        if (!_disposed) action();
+      }),
+    );
+  }
+
+  void dispose() {
+    _disposed = true;
+    for (final timer in _timers) {
+      timer.cancel();
+    }
+    _timers.clear();
+  }
+}
 
 const int _wmCopyData = 0x004A;
 const int _wmDestroy = 0x0002;
@@ -196,14 +321,22 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
   final String _speedText;
   int _hwnd = 0;
   int _mpcWindow = 0;
-  bool _speedSent = false;
   bool _disposed = false;
-  final List<Timer> _timers = [];
+  late final MpcBeSpeedScheduler _scheduler = MpcBeSpeedScheduler(
+    send: _sendSpeed,
+    ready: () => !_disposed && _mpcWindow != 0,
+  );
+  Timer? _capTimer;
 
   @override
   int get hostWindow => _hwnd;
 
   static _WindowsMpcBeSlaveHost? create(double speed) {
+    // 新一集的宿主替换旧宿主：MPC-BE 的 hMasterWnd 只指向最新一个，
+    // 旧宿主留着也收不到事件，只会堆隐藏窗口。
+    for (final old in _hosts.values.toList()) {
+      old.dispose();
+    }
     final host = _WindowsMpcBeSlaveHost._(formatExternalSpeed(speed));
     try {
       host._createWindow();
@@ -213,14 +346,10 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
     }
     if (host._hwnd == 0) return null;
     _hosts[host._hwnd] = host;
-    // 事件漏接兜底：加载慢的网络流可能几秒后才 loaded。
-    for (final seconds in const [2, 5, 10]) {
-      host._timers.add(
-        Timer(Duration(seconds: seconds), host._sendSpeedIfReady),
-      );
-    }
-    // 最长保留 2 分钟：够等加载，又不留常驻窗口。
-    host._timers.add(Timer(const Duration(minutes: 2), host.dispose));
+    host._scheduler.start();
+    // 常驻到 CMD_DISCONNECT / 被新宿主替换；上限只是防泄漏兜底，
+    // 要够覆盖同一实例内连播多集。
+    host._capTimer = Timer(const Duration(hours: 6), host.dispose);
     return host;
   }
 
@@ -295,11 +424,11 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
       case _cmdConnect:
         _mpcWindow = int.tryParse(text.trim()) ?? 0;
       case _cmdState:
-        if (int.tryParse(text.trim()) == _mlsLoaded) _sendSpeedIfReady();
+        _scheduler.onState(int.tryParse(text.trim()) ?? -1);
       case _cmdPlayMode:
-        if (int.tryParse(text.trim()) == _psPlay) _sendSpeedIfReady();
+        _scheduler.onPlayMode(int.tryParse(text.trim()) ?? -1);
       case _cmdNowPlaying:
-        _sendSpeedIfReady();
+        _scheduler.onNowPlaying(text);
       case _cmdDisconnect:
         dispose();
     }
@@ -312,8 +441,8 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
     return String.fromCharCodes(end < 0 ? units : units.sublist(0, end));
   }
 
-  void _sendSpeedIfReady() {
-    if (_disposed || _speedSent || _mpcWindow == 0) return;
+  void _sendSpeed() {
+    if (_disposed || _mpcWindow == 0) return;
     final text = _speedText.toNativeUtf16();
     final copyData = calloc<_CopyDataStruct>();
     try {
@@ -327,12 +456,8 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
         _hwnd,
         copyData.address,
       );
-      _speedSent = true;
-      // 发完留几秒再拆窗口：MPC-BE 后续状态消息发到已销毁窗口无害，
-      // 但立刻拆可能赶在它处理完连接握手之前。
-      _timers.add(Timer(const Duration(seconds: 5), dispose));
     } catch (_) {
-      // 发送失败不影响播放本身；定时兜底还会再试（_speedSent 未置位）。
+      // 发送失败不影响播放本身；调度器的重发还会再试。
     } finally {
       calloc.free(copyData);
       malloc.free(text);
@@ -343,10 +468,9 @@ class _WindowsMpcBeSlaveHost implements MpcBeSlaveHost {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    for (final timer in _timers) {
-      timer.cancel();
-    }
-    _timers.clear();
+    _scheduler.dispose();
+    _capTimer?.cancel();
+    _capTimer = null;
     if (_hwnd != 0) {
       _hosts.remove(_hwnd);
       try {

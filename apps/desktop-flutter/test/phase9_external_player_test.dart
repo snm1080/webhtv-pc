@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -535,6 +536,75 @@ void main() {
       expect(formatExternalSpeed(1.25), '1.25');
     });
 
+    test('倍速调度：NOWPLAYING 立即发并延迟重发，STATE 只排延迟', () {
+      final clock = _FakeClock();
+      var sends = 0;
+      final scheduler = MpcBeSpeedScheduler(
+        send: () => sends++,
+        ready: () => true,
+        timerFactory: clock.timer,
+        nowFactory: () => clock.now,
+      );
+      scheduler.start();
+      // STATE=loaded 在 post-open 开头到：不能立刻发（会被重置）。
+      scheduler.onState(2);
+      expect(sends, 0);
+      clock.advance(const Duration(milliseconds: 800));
+      expect(sends, 1);
+      // NOWPLAYING 到达：立即发 + 1.5s/4s 重发盖瞬时失败。
+      scheduler.onNowPlaying('剧名|作者|||3600');
+      expect(sends, 2);
+      clock.advance(const Duration(seconds: 5));
+      expect(sends, 4);
+      // 事件已触发，盲发兜底不再发。
+      clock.advance(const Duration(seconds: 80));
+      expect(sends, 4);
+      scheduler.dispose();
+    });
+
+    test('倍速调度：同实例切下一集再发，相同 NOWPLAYING 不重复', () {
+      final clock = _FakeClock();
+      var sends = 0;
+      final scheduler = MpcBeSpeedScheduler(
+        send: () => sends++,
+        ready: () => true,
+        timerFactory: clock.timer,
+        nowFactory: () => clock.now,
+      );
+      scheduler.start();
+      scheduler.onNowPlaying('剧名|作者|||3600');
+      scheduler.onNowPlaying('剧名|作者|||3600');
+      clock.advance(const Duration(seconds: 5));
+      expect(sends, 3);
+      // 下一集（时长不同）：新一轮再发。
+      scheduler.onNowPlaying('剧名|作者|||3540');
+      clock.advance(const Duration(seconds: 5));
+      expect(sends, 6);
+      scheduler.dispose();
+    });
+
+    test('倍速调度：事件全漏时盲发兜底，未连接时顺延', () {
+      final clock = _FakeClock();
+      var sends = 0;
+      var connected = false;
+      final scheduler = MpcBeSpeedScheduler(
+        send: () => sends++,
+        ready: () => connected,
+        timerFactory: clock.timer,
+        nowFactory: () => clock.now,
+      );
+      scheduler.start();
+      clock.advance(const Duration(seconds: 6));
+      expect(sends, 0, reason: '还没 CONNECT 不发');
+      connected = true;
+      clock.advance(const Duration(seconds: 70));
+      expect(sends, greaterThanOrEqualTo(3));
+      scheduler.dispose();
+      final before = sends;
+      clock.advance(const Duration(seconds: 120));
+      expect(sends, before, reason: 'dispose 后不再发');
+    });
+
     test('固定倍速设置往返持久化，改回 1 也落盘', () async {
       final store = UiPreferencesStore(path: settingsPath);
       await store.load();
@@ -1033,6 +1103,52 @@ void main() {
 class _FakeProcess implements Process {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// 倍速调度假时钟：手动推进，定时器到期按序触发。
+class _FakeClock {
+  DateTime now = DateTime(2026, 12, 28, 21, 36);
+  final List<_FakeTimer> timers = [];
+
+  Timer timer(Duration delay, void Function() action) {
+    final t = _FakeTimer(now.add(delay), action);
+    timers.add(t);
+    return t;
+  }
+
+  void advance(Duration step) {
+    final target = now.add(step);
+    while (true) {
+      final due =
+          timers
+              .where((t) => t.active && !t.at.isAfter(target))
+              .toList()
+            ..sort((a, b) => a.at.compareTo(b.at));
+      if (due.isEmpty) break;
+      final t = due.first;
+      now = t.at;
+      t.active = false;
+      t.action();
+    }
+    now = target;
+  }
+}
+
+class _FakeTimer implements Timer {
+  _FakeTimer(this.at, this.action);
+
+  final DateTime at;
+  final void Function() action;
+  bool active = true;
+
+  @override
+  void cancel() => active = false;
+
+  @override
+  bool get isActive => active;
+
+  @override
+  int get tick => 0;
 }
 
 /// MPC-BE slave 宿主替身：只记句柄与释放，不建真窗口。

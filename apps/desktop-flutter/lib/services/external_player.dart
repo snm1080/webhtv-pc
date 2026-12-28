@@ -22,7 +22,8 @@ import 'package:path/path.dart' as p;
 
 import 'mpc_be_slave.dart';
 
-export 'mpc_be_slave.dart' show MpcBeSlaveHost, formatExternalSpeed;
+export 'mpc_be_slave.dart'
+    show MpcBeSlaveHost, MpcBeSpeedScheduler, formatExternalSpeed;
 
 /// 一个可用的外部播放器。
 class ExternalPlayer {

@@ -551,9 +551,9 @@ void main() {
       expect(sends, 0);
       clock.advance(const Duration(milliseconds: 800));
       expect(sends, 1);
-      // NOWPLAYING 到达：立即发 + 1.5s/4s 重发盖瞬时失败。
+      // NOWPLAYING 到达：发 + 1.5s/4s 重发盖瞬时失败
+      // （与上次发送间隔不足 600ms 时先合并顺延）。
       scheduler.onNowPlaying('剧名|作者|||3600');
-      expect(sends, 2);
       clock.advance(const Duration(seconds: 5));
       expect(sends, 4);
       // 事件已触发，盲发兜底不再发。

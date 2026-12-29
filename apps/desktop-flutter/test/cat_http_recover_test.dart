@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:webhtv_pc/core/cat_http.dart';
-import 'package:webhtv_pc/core/protocol.dart';
+import 'package:webhtv_pc/core/ipc_protocol.dart';
 
 void main() {
   CatHttpCall playCall() => CatHttpRequestBuilder(

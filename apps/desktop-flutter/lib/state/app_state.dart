@@ -876,6 +876,9 @@ class AppState extends ChangeNotifier
   late final CatHttpClient _catHttpClient = CatHttpClient(
     client: _injectedHttpClient,
     debugLog: _spiderDebugLog,
+    // 猫源 Node 进程运行中死亡时探活/原地重启并重试一次，
+    // 自动连播切集不再需要关掉重开应用（2026-12-29 实测）。
+    recover: (uri) async => _catRuntime?.recover(uri),
   );
   late final SpiderRouter _router;
   late final AndroidPlaybackBridge _androidPlaybackBridge;

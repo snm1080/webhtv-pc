@@ -51,7 +51,22 @@ class CatHttpCall {
 
   String get summary =>
       'POST ${redactUrl(uri.toString())} route=$route keys=${body.keys.toList()..sort()}';
+
+  /// 同一请求换到新 origin（猫源进程重启后端口可能变化，路径/查询不变）。
+  CatHttpCall withOrigin(Uri origin) => CatHttpCall(
+    route: route,
+    uri: origin.replace(
+      path: uri.path,
+      query: uri.hasQuery ? uri.query : null,
+    ),
+    body: body,
+    headers: headers,
+  );
 }
+
+/// 连接失败后的恢复回调：入参是失败的请求地址，返回可重试的 origin
+/// （同地址 = 仅陈旧连接，换地址 = 后端已重启）；返回 null 表示不恢复。
+typedef CatHttpRecover = Future<Uri?> Function(Uri failedUri);
 
 /// 请求构造器：归一化 `api`、装配路由与请求体（§9.4）。
 class CatHttpRequestBuilder {
@@ -194,9 +209,17 @@ class CatHttpClient {
     this.userAgent = HttpApiRequestBuilder.defaultUserAgent,
     this.maxResponseBytes = 8 * 1024 * 1024,
     this.debugLog,
+    this.recover,
   }) : _client = client ?? http.Client();
 
   final SpiderDebugLog? debugLog;
+
+  /// 本机猫源进程死亡/连接陈旧时的恢复钩子（见 [CatHttpRecover]）。
+  ///
+  /// 只在**连接层**失败（`ClientException`，含 socket 拒绝/重置）时触发，
+  /// 恢复成功后同一请求自动重试一次；业务错误与非 2xx 永不触发，
+  /// 避免把站点自身的问题误判成进程死亡反复重启。
+  final CatHttpRecover? recover;
   final http.Client _client;
   final Duration timeout;
   final String userAgent;
@@ -207,8 +230,42 @@ class CatHttpClient {
 
   void close() => _client.close();
 
-  /// 按 `api` 与动作发起请求。
+  /// 按 `api` 与动作发起请求；连接层失败且 [recover] 恢复成功时重试一次。
+  ///
+  /// 背景（2026-12-29 Sam 实测）：猫源 Node 进程在外部播放器播一集期间
+  /// 静默死亡（内存上限被内核杀），自动连播的 `/play` 撞上死连接报
+  /// `_ClientSocketException`，此前只能关掉重开应用。恢复钩子负责探活/
+  /// 重启进程，这里只负责把同一请求在新 origin 上重发一次。
   Future<SiteResult> call(
+    CatHttpCall call, {
+    required String siteKey,
+    VodIdentityHint? identity,
+    RequestCancellation? cancellation,
+  }) async {
+    try {
+      return await _callOnce(
+        call,
+        siteKey: siteKey,
+        identity: identity,
+        cancellation: cancellation,
+      );
+    } on SpiderError catch (error) {
+      final hook = recover;
+      if (hook == null || error.details['connectionFailure'] != true) rethrow;
+      cancellation?.throwIfCancelled();
+      final origin = await hook(call.uri);
+      if (origin == null) rethrow;
+      cancellation?.throwIfCancelled();
+      return _callOnce(
+        call.withOrigin(origin),
+        siteKey: siteKey,
+        identity: identity,
+        cancellation: cancellation,
+      );
+    }
+  }
+
+  Future<SiteResult> _callOnce(
     CatHttpCall call, {
     required String siteKey,
     VodIdentityHint? identity,
@@ -277,7 +334,13 @@ class CatHttpClient {
         code: SpiderErrorCode.httpError,
         message: 'cat http 请求失败：${error.runtimeType}',
         siteKey: siteKey,
-        details: {'route': call.route},
+        retryable: error is http.ClientException,
+        details: {
+          'route': call.route,
+          // 连接层失败（拒绝/重置/陈旧 keep-alive）才允许恢复钩子介入；
+          // `_ClientSocketException` 是 ClientException 子类，一并命中。
+          if (error is http.ClientException) 'connectionFailure': true,
+        },
       );
     } finally {
       finished = true;

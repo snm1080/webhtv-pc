@@ -62,7 +62,10 @@ class CatNodeRuntime {
     HttpClient? httpClient,
     this.httpTimeout = const Duration(seconds: 3),
     this.startTimeout = const Duration(seconds: 55),
-    this.maxMemoryBytes = 256 * 1024 * 1024,
+    // 长驻 bundle + 红果解密代理：256MB 曾在连播约一小时后被 Job 上限
+    // 静默杀掉（2026-12-29 实测，退出无日志、切集才暴露）。PC 端放宽到
+    // 1GB 作业上限、512MB V8 老生代，余量给代理 Buffer（堆外）。
+    this.maxMemoryBytes = 1024 * 1024 * 1024,
     this.maxCpuSeconds = 0,
     this.onDanmakuReady,
   }) : _probe = httpClient ?? HttpClient() {
@@ -92,6 +95,20 @@ class CatNodeRuntime {
   WindowsJobObject? _job;
   bool _stopRequested = false;
 
+  /// 最近一次成功启动的参数：进程运行中死亡后 [recover] 靠它原地重启，
+  /// 不需要用户关掉重开应用（2026-12-29 Sam 实测的恢复路径）。
+  String? _lastBundleDir;
+  String? _lastSourceKey;
+
+  /// 当前进程已确认退出（非主动 stop）。死亡后 session 立即作废，
+  /// 不再让请求打到死端口上假装还活着。
+  bool _dead = false;
+
+  /// 重启单飞 + 冷却：连播切集与手动重试可能同时撞上死连接，
+  /// 只允许一个重启在飞；刚重启又死则冷却内不再拉起，避免重启循环。
+  Future<Uri?>? _restarting;
+  DateTime? _lastRestartAt;
+
   /// 已就绪的会话；null 表示未启动/失败。
   CatRuntimeSession? _session;
 
@@ -106,7 +123,7 @@ class CatNodeRuntime {
 
   CatRuntimeSession? get session => _session;
 
-  bool get isRunning => _session != null && _process != null && _process!.pid > 0;
+  bool get isRunning => _session != null && !_dead && _process != null;
 
   // ---------------------------------------------------------------------------
   // 启动
@@ -138,7 +155,7 @@ class CatNodeRuntime {
       nodeCommand.executable,
       [
         ...nodeCommand.arguments,
-        '--max-old-space-size=256',
+        '--max-old-space-size=512',
         bootPath,
       ],
       workingDirectory: bundleDir,
@@ -148,14 +165,23 @@ class CatNodeRuntime {
     _process = process;
     _job?.assign(process.pid);
 
-    // 兜底：Node 进程立刻退出（bundle require 失败等）时报可定位错误。
+    // 进程退出必须留痕并作废会话——包括**就绪之后**的运行中死亡。
+    // 旧实现 `if (_session != null) return;` 把运行中死亡完全吞掉：
+    // 进程被内存上限杀掉时无任何日志，session 仍指向死端口，直到
+    // 自动连播切集才报 _ClientSocketException（2026-12-29 实测）。
     process.exitCode.then((code) {
-      if (_stopRequested || _session != null) return;
+      if (_stopRequested || !identical(_process, process)) return;
+      final wasReady = _session != null;
+      _dead = true;
+      _session = null;
       log.warning(
-        '猫源 Node 进程提前退出 code=$code',
+        wasReady
+            ? '猫源 Node 进程运行中退出 code=$code，下次请求将自动重启'
+            : '猫源 Node 进程提前退出 code=$code',
         scope: 'cat',
       );
-      _session = null;
+      // 弹幕服务随进程一起消失，地址立刻作废（与 stop() 同口径）。
+      onDanmakuReady?.call('');
     });
 
     // stdout/stderr 只入日志（boot.js 的候选端口是写文件，不走 stdout）。
@@ -189,6 +215,9 @@ class CatNodeRuntime {
       sourceKey: sourceKey,
     );
     _session = session;
+    _dead = false;
+    _lastBundleDir = bundleDir;
+    _lastSourceKey = sourceKey;
     log.info('猫源就绪 port=$port sites=${await _probeSites(port)}', scope: 'cat');
     _startDanmakuDiscovery(
       bundleDir: bundleDir,
@@ -208,6 +237,66 @@ class CatNodeRuntime {
     } catch (_) {
       return 0;
     }
+  }
+
+  /// 连接失败恢复（[CatHttpRecover] 的实现）：探活或原地重启猫源进程。
+  ///
+  /// 只处理本机回环、且与当前/最近会话同端口的失败——远程 cat http
+  /// 站点的连接问题不是本进程的锅，绝不因此重启。进程还活着且探活
+  /// 成功时返回原 origin（陈旧 keep-alive 连接，重发即可）；进程已死
+  /// 或探活失败则用上次参数重启，返回新 origin 供请求重试一次。
+  /// 主动 [stop] 后（换源/退出）一律不恢复。
+  Future<Uri?> recover(Uri failedUri) async {
+    if (_stopRequested) return null;
+    final host = failedUri.host;
+    if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
+      return null;
+    }
+    final bundleDir = _lastBundleDir;
+    final sourceKey = _lastSourceKey;
+    if (bundleDir == null || sourceKey == null) return null;
+    final session = _session;
+    if (!_dead && session != null) {
+      if (session.port != failedUri.port) return null;
+      // 进程在册：先探活区分「陈旧连接」与「假死」。
+      try {
+        await _fetchConfig(session.port)
+            .timeout(const Duration(milliseconds: 1500));
+        log.info('猫源探活正常，按陈旧连接重试 port=${session.port}', scope: 'cat');
+        return Uri.parse(session.baseUrl);
+      } catch (_) {
+        log.warning('猫源探活失败，重启进程 port=${session.port}', scope: 'cat');
+      }
+    }
+    return _restart(bundleDir, sourceKey);
+  }
+
+  /// 单飞重启：并发恢复请求共享同一次重启；冷却期内刚重启又死的不再拉起。
+  Future<Uri?> _restart(String bundleDir, String sourceKey) {
+    final inFlight = _restarting;
+    if (inFlight != null) return inFlight;
+    final last = _lastRestartAt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 15)) {
+      log.warning('猫源刚重启过仍不可用，冷却期内不再重启', scope: 'cat');
+      return Future<Uri?>.value(null);
+    }
+    _lastRestartAt = DateTime.now();
+    final future = () async {
+      try {
+        log.info('猫源进程自动重启中', scope: 'cat');
+        final session = await start(bundleDir, sourceKey);
+        log.info('猫源进程自动重启完成 port=${session.port}', scope: 'cat');
+        return Uri.parse(session.baseUrl);
+      } catch (error) {
+        log.warning('猫源进程自动重启失败：$error', scope: 'cat');
+        return null;
+      } finally {
+        _restarting = null;
+      }
+    }();
+    _restarting = future;
+    return future;
   }
 
   /// 拉取 `/config` 原始文本。
